@@ -1,14 +1,14 @@
-Torus Browser 1.0.1: polish, sounds and fixes.
+Torus Browser 1.0.2: second polish and error pass.
 
-- New opening: comets of light spiral in and become the Torus ring, with a soft chime as the shield lands
-- Burn is now a wall of fire that sweeps the page away, with its own sound and a buzz
-- Sounds and touch vibration, each with a switch in Settings > Look and layout; quiet when the phone is on silent or vibrate
-- Burn now also clears the Privacy Report, and the new tab page shows the fresh totals straight away
-- A Reader view comes back as its article after a restart instead of a blank tab
-- The keyboard is asked not to learn what you type in private and Tor tabs
-- Tor tabs show a cleaner connecting ring, and Settings says Connecting, On or Off
-- The address bar offers to copy the current page's clean link instead of searching for its address
-- The new tab page wallpaper drifts in and then rests, saving battery
-- Shortcuts from the home screen open straight away, without the opening
+- Find in page now stays above the keyboard, and highlights clear when you close it
+- Reader view uses the article's own headline and no longer repeats it
+- Swiping between tabs on the address bar and swiping tab cards away now glide and spring back
+- Shields panel ring and counter animate in smoothly
+- Ad and cookie-banner hiding now works on the very first page after the app starts
+- New onion icon for Tor everywhere; the Torus mark stays clear on light themes
+- Asks once for notification permission on Android 13+ so download progress shows
+- A failed download no longer leaves an empty file behind
+- Password boxes no longer learn or suggest what you type
+- Sites with a numbered address show a globe instead of a stray digit
 
 Installs over the earlier version and keeps everything.
