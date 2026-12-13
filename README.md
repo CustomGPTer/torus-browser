@@ -12,15 +12,37 @@
 
 Torus Browser is a private web browser for Android phones and tablets. Shields+ blocks adverts, trackers, malware and cookie banners on every site, sites forget you when you close them, and private tabs and Tor tabs are built in. No account, no adverts of its own and no tracking.
 
-- Shields+: blocks adverts, trackers, malware and cookie banners on every site
-- Forget by default: sites lose their cookies when you close them, unless you keep them
-- Private tabs and Tor tabs built in
-- Fingerprint protection, total cookie isolation, HTTPS-only and encrypted DNS
-- Bottom address bar with swipe-to-switch tabs, and a command bar
-- Reader, read aloud, on-phone translation, Playlist and an optional on-phone AI assistant
-- No accounts, no adverts of its own, no tracking
+### Shields+
 
-> **Please read before you download:** Saving videos and music from websites can break copyright law. [What the law says](https://torusapps.com/law/#torus-browser).
+- **Adverts and trackers blocked:** Built on the EasyList, EasyPrivacy and Peter Lowe lists, updated daily on your phone.
+- **Cookie banners gone:** Shields+ rejects cookie banners for you, or hides them when it can't.
+- **Malware and phishing warnings:** Known bad sites open a warning page first, checked on your phone with no lookups sent anywhere.
+- **Clean links:** Tracking codes are taken out of links, and AMP pages open the real page.
+- **Per-site control:** Turn Shields+ or JavaScript off for one site in a tap if it doesn't work properly.
+- **Three levels:** Standard, Strict (also blocks annoyances) or Off.
+
+### Privacy
+
+- **Forget by default:** A site's cookies and data are deleted when you close its last tab, unless you keep it.
+- **Private tabs:** Nothing is kept when you close them, not even in the Privacy Report.
+- **Tor tabs:** Pages go through three Tor relays, so sites see a Tor address, not yours. Each site gets its own Tor circuit.
+- **Fingerprint protection:** Sites can't recognise your phone by its quirks, such as its screen, fonts and hardware.
+- **Total cookie isolation:** Each site keeps its own cookies, so one site can't follow you onto another.
+- **HTTPS-only and encrypted DNS:** Pages use encrypted connections, and address lookups go to Quad9 or a provider you choose, encrypted.
+- **VPN rule:** Off, warn when your VPN is off, or only browse while your VPN is on.
+- **Burn:** Close everything and wipe history, cookies, site data and cache in one tap, from the menu or a quick-settings tile.
+- **App lock:** Optional lock with your fingerprint or screen lock, for the whole app or just private tabs.
+
+### Browsing
+
+- **Address bar at the bottom:** Within reach of your thumb, docked to the edge, or move it to the top.
+- **Command bar:** Search, open tabs, history and bookmarks from one box.
+- **Reader and Listen:** Read just the article, in your choice of theme and size, or have it read aloud.
+- **Translate on your phone:** Pages are translated on the phone, not sent off to a translation service.
+- **Playlist:** Save videos and music to play later, in the background or picture-in-picture.
+- **Password manager:** Saves and fills logins, encrypted with your phone's secure key store.
+- **Add-ons:** Firefox add-ons, with a recommended list.
+- **Assistant:** An optional AI assistant that runs on your phone. Nothing is sent anywhere.
 
 ## Download the Torus Browser APK
 
