@@ -1,7 +1,9 @@
-Torus Browser 1.0.5: fixes the browser closing when a pop-up opens.
+Torus Browser 1.0.6: pop-up ad blocking.
 
-- Fixed the browser closing when a site opens a new window, for example when you tap an advert's close button that opens a pop-up, or a link that opens in a new tab. The new window now opens as a tab
-- Closing that tab (its own close button, or Back) takes you straight back to the page that opened it
-- Pop-ups that try to open without a tap are still blocked, with "Allow once"
+- Pop-up ads are now blocked, including the ones that open when you tap an advert's close button or anywhere on some sites. Shields+ checks each new window before it appears, using the ad lists' pop-up rules
+- Pop-ups that open blank and then jump to an advert are caught too, and the empty window is closed
+- When one is blocked you'll see "Pop-up ad blocked" with "Allow once", in case you wanted it
+- Sign-in, payment and normal links that open in a new tab still open as before
+- Ad and privacy lists refreshed
 
 Installs over the earlier version and keeps everything.
