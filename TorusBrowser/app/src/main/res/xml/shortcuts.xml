@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut android:shortcutId="new" android:enabled="true" android:icon="@drawable/ic_shortcut_new" android:shortcutShortLabel="@string/shortcut_new">
+        <intent android:action="uk.jj.torusbrowser.NEW" android:targetPackage="uk.jj.torusbrowser" android:targetClass="uk.jj.torusbrowser.ui.MainActivity" />
+    </shortcut>
+    <shortcut android:shortcutId="private" android:enabled="true" android:icon="@drawable/ic_shortcut_private" android:shortcutShortLabel="@string/shortcut_private">
+        <intent android:action="uk.jj.torusbrowser.PRIVATE" android:targetPackage="uk.jj.torusbrowser" android:targetClass="uk.jj.torusbrowser.ui.MainActivity" />
+    </shortcut>
+    <shortcut android:shortcutId="tor" android:enabled="true" android:icon="@drawable/ic_shortcut_tor" android:shortcutShortLabel="@string/shortcut_tor">
+        <intent android:action="uk.jj.torusbrowser.TOR" android:targetPackage="uk.jj.torusbrowser" android:targetClass="uk.jj.torusbrowser.ui.MainActivity" />
+    </shortcut>
+    <shortcut android:shortcutId="burn" android:enabled="true" android:icon="@drawable/ic_stat_fire" android:shortcutShortLabel="@string/shortcut_burn">
+        <intent android:action="uk.jj.torusbrowser.BURN" android:targetPackage="uk.jj.torusbrowser" android:targetClass="uk.jj.torusbrowser.ui.MainActivity" />
+    </shortcut>
+</shortcuts>

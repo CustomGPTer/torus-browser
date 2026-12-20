@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Torus Browser</string>
+    <string name="search_with">Search with Torus</string>
+    <string name="burn_tile">Burn</string>
+    <string name="shortcut_private">Private tab</string>
+    <string name="shortcut_tor">Tor tab</string>
+    <string name="shortcut_new">New tab</string>
+    <string name="shortcut_burn">Burn</string>
+</resources>

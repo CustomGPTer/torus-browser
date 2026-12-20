@@ -1,0 +1,17 @@
+:root { color-scheme: dark light; --bg:#0B0D1A; --card:#141833; --ink:#EEF0FF; --muted:#9AA0C8; --accent:#8B5CF6; --accent2:#22D3EE; --warn:#F97066; }
+@media (prefers-color-scheme: light) { :root { --bg:#F6F7FD; --card:#FFFFFF; --ink:#101330; --muted:#5B6185; } }
+* { box-sizing: border-box; }
+html, body { margin:0; padding:0; background:var(--bg); color:var(--ink); font: 16px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+.wrap { min-height:100vh; display:flex; align-items:center; justify-content:center; padding:28px; }
+.card { width:100%; max-width:440px; background:var(--card); border-radius:28px; padding:32px 26px; text-align:center; box-shadow:0 20px 60px rgba(0,0,0,.25); }
+.ring { width:96px; height:96px; margin:0 auto 18px; border-radius:50%; position:relative; background:conic-gradient(from 200deg, var(--accent), var(--accent2), var(--accent)); }
+.ring::after { content:""; position:absolute; inset:16px; border-radius:50%; background:var(--card); }
+.ring.warn { background:conic-gradient(from 200deg, #F97066, #FDB022, #F97066); }
+.ring.spin { animation: spin 1.6s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+h1 { font-size:22px; margin:0 0 8px; }
+p { color:var(--muted); margin:0 0 14px; }
+.addr { font-size:13px; word-break:break-all; color:var(--muted); background:rgba(127,127,170,.12); padding:10px 12px; border-radius:12px; margin:14px 0 20px; }
+button { appearance:none; border:0; border-radius:999px; padding:14px 22px; font-size:16px; font-weight:600; width:100%; margin-top:10px; cursor:pointer; }
+.primary { background:linear-gradient(90deg, var(--accent), var(--accent2)); color:#fff; }
+.ghost { background:transparent; color:var(--muted); }

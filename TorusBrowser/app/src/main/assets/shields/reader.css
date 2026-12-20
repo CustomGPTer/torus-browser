@@ -1,0 +1,27 @@
+:root { --size: 19px; }
+* { box-sizing: border-box; }
+body { margin:0; transition: background .25s, color .25s; }
+body.light { background:#FFFFFF; color:#15172A; --muted:#6A6F8F; --line:#E7E8F2; --link:#6D3FE0; }
+body.sepia { background:#F6EEDC; color:#3B2F1E; --muted:#7D6A4E; --line:#E6DBC2; --link:#8A4B12; }
+body.dark { background:#0E1022; color:#E6E8FA; --muted:#8E93BA; --line:#22264A; --link:#A78BFA; }
+body.sans main { font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+body.serif main { font-family: Georgia, "Noto Serif", "Droid Serif", serif; }
+.bar { position:sticky; top:0; z-index:2; display:flex; gap:6px; align-items:center; padding:10px 12px; background:inherit; border-bottom:1px solid var(--line); font-family:system-ui, sans-serif; overflow-x:auto; }
+.bar button { appearance:none; border:1px solid var(--line); background:transparent; color:inherit; border-radius:999px; padding:8px 12px; font-size:14px; white-space:nowrap; }
+.dots { display:flex; gap:6px; margin:0 4px; }
+.dot { width:30px; height:30px; padding:0 !important; }
+.dot.on { outline: 2px solid var(--link); outline-offset: 2px; }
+.bar button:active { transform: scale(.96); }
+.dot.light { background:#fff !important; } .dot.sepia { background:#F6EEDC !important; } .dot.dark { background:#0E1022 !important; }
+#listen { margin-left:auto; background:linear-gradient(90deg,#8B5CF6,#22D3EE) !important; color:#fff !important; border:0 !important; font-weight:600; }
+main { max-width: 720px; margin: 0 auto; padding: 22px 22px 80px; font-size: var(--size); line-height: 1.65; }
+.site { color:var(--muted); font-size: .8em; text-transform: uppercase; letter-spacing: .06em; font-family: system-ui, sans-serif; }
+h1 { font-size: 1.6em; line-height: 1.25; margin: .3em 0 .3em; }
+.by { color:var(--muted); font-size:.85em; margin-bottom: 1.4em; font-family: system-ui, sans-serif; }
+article img, article video, article figure { max-width: 100%; height: auto; border-radius: 12px; }
+article figure { margin: 1.2em 0; } figcaption { color:var(--muted); font-size:.8em; }
+article a { color: var(--link); }
+article pre, article code { font-size: .85em; overflow-x: auto; }
+article blockquote { margin: 1em 0; padding-left: 1em; border-left: 3px solid var(--link); color: var(--muted); }
+.muted { color: var(--muted); }
+.orig { display:block; margin-top: 2em; color: var(--link); font-family: system-ui, sans-serif; font-size: .9em; }

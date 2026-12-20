@@ -1,0 +1,18 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Reader</title><link rel="stylesheet" href="reader.css"></head>
+<body class="dark sans">
+<div class="bar" id="bar">
+  <button id="smaller" aria-label="Smaller text">A−</button>
+  <button id="bigger" aria-label="Bigger text">A+</button>
+  <button id="font" aria-label="Change font">Serif</button>
+  <span class="dots">
+    <button class="dot light" data-t="light" aria-label="Light"></button>
+    <button class="dot sepia" data-t="sepia" aria-label="Sepia"></button>
+    <button class="dot dark" data-t="dark" aria-label="Dark"></button>
+  </span>
+  <button id="listen" aria-label="Read aloud">▶ Listen</button>
+</div>
+<main id="main"><div class="site" id="site"></div><h1 id="title"></h1><div class="by" id="by"></div><article id="body"><p class="muted">Getting the article…</p></article>
+<a class="orig" id="orig">Open the original page</a></main>
+<script src="reader.js"></script></body></html>
