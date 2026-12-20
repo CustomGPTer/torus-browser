@@ -1,9 +1,8 @@
-Torus Browser 1.0.6: pop-up ad blocking.
+Torus Browser 1.0.7
 
-- Pop-up ads are now blocked, including the ones that open when you tap an advert's close button or anywhere on some sites. Shields+ checks each new window before it appears, using the ad lists' pop-up rules
-- Pop-ups that open blank and then jump to an advert are caught too, and the empty window is closed
-- When one is blocked you'll see "Pop-up ad blocked" with "Allow once", in case you wanted it
-- Sign-in, payment and normal links that open in a new tab still open as before
-- Ad and privacy lists refreshed
+New
+- Torus Browser is now open source under the GNU GPL version 3. Anyone can read the code, check what it does and build it themselves: github.com/CustomGPTer/torus-browser
+- Settings > About has an "Open source (GPL-3.0)" row that opens the source code and licence, and a credit line.
+- Each release is now checked automatically against the published source, file for file.
 
-Installs over the earlier version and keeps everything.
+Nothing else has changed. Install over your current Torus Browser to keep everything.
