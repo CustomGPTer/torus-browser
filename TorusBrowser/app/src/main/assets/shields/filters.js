@@ -113,6 +113,18 @@
     const i = d.indexOf('.');
     return i > 0 ? d.slice(0, i) : d;
   };
+  // Every entity key for a host: "www.google.co.uk" -> ["www.google.*", "google.*"].
+  Psl.prototype.entityKeys = function (host) {
+    const d = this.domain(host);
+    const i = d.indexOf('.');
+    if (i <= 0 || IPV4.test(host) || host.indexOf(':') >= 0) return [];
+    const suffix = d.slice(i);                       // ".co.uk"
+    const left = host.slice(0, host.length - suffix.length); // "www.google"
+    const out = [];
+    let h = left;
+    while (h) { out.push(h + '.*'); const dot = h.indexOf('.'); if (dot < 0) break; h = h.slice(dot + 1); }
+    return out;
+  };
 
   // ---- Compiling lists ---------------------------------------------------------
   const HOST_RE = /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/;
@@ -138,13 +150,15 @@
       else if (name === 'elemhide' || name === 'ehide') flags |= F_ELEMHIDE;
       else if (name === 'badfilter') flags |= 1 << 30;
       else if (OPT_TYPES[name] !== undefined) {
-        if (OPT_TYPES[name] === 2048 && !neg) flags |= F_DOC;
+        if ((OPT_TYPES[name] === 2048 || OPT_TYPES[name] === 8191) && !neg) flags |= F_DOC;
         if (neg) exc |= OPT_TYPES[name]; else inc |= OPT_TYPES[name];
       } else if (IGNORED_OPTS.has(name) || IGNORED_OPTS.has(opt)) { /* fine */ }
       else if (SKIP_OPTS.has(name)) return null;
       else return null;
     }
-    let types = inc ? inc : (exc ? (4095 & ~exc) : 0);
+    // A negated type ("$~script") means every other sub-resource, never the page itself:
+    // pages are only matched by an explicit $document.
+    let types = inc ? inc : (exc ? (ALL_BUT_DOC & ~exc) : 0);
     if (exc && inc) types = inc & ~exc;
     return { flags, types, domains };
   }
@@ -347,7 +361,10 @@
   }
 
   Engine.prototype.add = function (f) {
-    const [kind, flags, pat, types, domains] = f;
+    const [kind, flags, pat, types0, domains] = f;
+    let types = types0;
+    // Lists compiled before 1.0.8 gave "$~type" rules the page type too: take it off again.
+    if ((types & 2048) && !(flags & F_DOC) && types !== 8191) types &= ~2048;
     const exc = (flags & F_EXCEPTION) !== 0;
     const obj = { k: kind, f: flags, p: pat, t: types, d: domains ? parseDomains(domains) : null, re: null };
     this.netCount++;
@@ -381,7 +398,7 @@
   function hostMatchesList(host, list, psl) {
     for (const d of list) {
       if (d.endsWith('.*')) {
-        if (psl.entity(host) === d.slice(0, -2)) return true;
+        if (psl.entityKeys(host).indexOf(d) >= 0) return true;
       } else if (host === d || (host.length > d.length && host.endsWith(d) && host[host.length - d.length - 1] === '.')) return true;
     }
     return false;
@@ -414,6 +431,8 @@
     return obj.re.test(obj.f & F_CASE ? req.urlRaw : req.url);
   };
 
+  // Returns an $important match if there is one anywhere (host, token or generic rules),
+  // otherwise the first ordinary match. Exceptions never beat an $important block.
   Engine.prototype.scan = function (req, hostMap, tokMap, loose) {
     // Host rules: walk "a.b.example.com" -> "b.example.com" -> "example.com"
     let h = req.host, found = null;
@@ -424,15 +443,19 @@
       if (dot < 0) break;
       h = h.slice(dot + 1);
     }
-    if (found) return found;
     for (const tok of req.tokens) {
       const list = tokMap.get(tok);
       if (!list) continue;
-      for (const o of list) if (this.optionsMatch(o, req) && this.patternMatch(o, req)) { if (o.f & F_IMPORTANT) return o; if (!found) found = o; }
+      for (const o of list) {
+        if (found && !(o.f & F_IMPORTANT)) continue;
+        if (this.optionsMatch(o, req) && this.patternMatch(o, req)) { if (o.f & F_IMPORTANT) return o; if (!found) found = o; }
+      }
     }
-    if (found) return found;
-    for (const o of loose) if (this.optionsMatch(o, req) && this.patternMatch(o, req)) return o;
-    return null;
+    for (const o of loose) {
+      if (found && !(o.f & F_IMPORTANT)) continue;
+      if (this.optionsMatch(o, req) && this.patternMatch(o, req)) { if (o.f & F_IMPORTANT) return o; if (!found) found = o; }
+    }
+    return found;
   };
 
   // Site-wide exception flags for a page host (document / generichide / elemhide).
@@ -471,15 +494,18 @@
     return block;
   };
 
+  // Every distinct token in the address, to the end of long paths and query strings.
+  // Bounded only by the address length (8 KB looked at), so long addresses can't hide a match.
+  const MAX_URL_SCAN = 8192;
   function tokenize(url) {
     const out = [];
     const re = /[a-z0-9%]{2,}/g;
+    const s = url.length > MAX_URL_SCAN ? url.slice(0, MAX_URL_SCAN) + ' ' + url.slice(-1024) : url;
     let m;
     const seen = new Set();
-    while ((m = re.exec(url)) !== null) {
+    while ((m = re.exec(s)) !== null) {
       const t = m[0];
       if (!seen.has(t)) { seen.add(t); out.push(t); }
-      if (out.length > 64) break;
     }
     return out;
   }
@@ -497,10 +523,9 @@
     const exc = new Set(this.genericExc);
     const sels = [];
     let hh = host;
-    const entity = this.psl.entity(host) + '.*';
     const keys = [];
     while (hh) { keys.push(hh); const dot = hh.indexOf('.'); if (dot < 0) break; hh = hh.slice(dot + 1); }
-    keys.push(entity);
+    for (const k of this.psl.entityKeys(host)) keys.push(k);
     for (const k of keys) { const xs = this.css.x[k]; if (xs) for (const s of xs) exc.add(s); }
     for (const k of keys) { const hs = this.css.h[k]; if (hs) for (const s of hs) if (!exc.has(s)) sels.push(s); }
     let css = sels.length ? sels.join(',\n') + '{display:none!important}\n' : '';
@@ -518,6 +543,36 @@
     for (let i = 0; i < list.length; i += 40) out += list.slice(i, i + 40).join(',\n') + '{display:none!important}\n';
     return out;
   }
+
+  // Generic hiding rules for embedded frames: only the rules whose leading #id or .class
+  // appears in the frame, so a frame never gets the whole half-megabyte sheet.
+  Engine.prototype.genericForFrame = function (host, ids, classes) {
+    host = host.toLowerCase();
+    const site = this.siteExceptions(host);
+    if (site & (F_ELEMHIDE | F_DOC | F_GENERICHIDE)) return '';
+    if (!this.genIndex) {
+      const idx = new Map();
+      for (const s of this.css.g) {
+        if (this.genericExc.has(s)) continue;
+        const m = /^([#.])([\w-]+)/.exec(s);
+        if (!m) continue;
+        const k = m[1] + m[2];
+        const l = idx.get(k); if (l) l.push(s); else idx.set(k, [s]);
+      }
+      this.genIndex = idx;
+    }
+    const exc = new Set();
+    let hh = host;
+    const keys = [];
+    while (hh) { keys.push(hh); const dot = hh.indexOf('.'); if (dot < 0) break; hh = hh.slice(dot + 1); }
+    for (const k of this.psl.entityKeys(host)) keys.push(k);
+    for (const k of keys) { const xs = this.css.x[k]; if (xs) for (const s of xs) exc.add(s); }
+    const out = [];
+    const take = k => { const l = this.genIndex.get(k); if (l) for (const s of l) if (!exc.has(s)) out.push(s); };
+    for (const id of (ids || []).slice(0, 2000)) take('#' + id);
+    for (const c of (classes || []).slice(0, 2000)) take('.' + c);
+    return out.length ? chunkCss(out) : '';
+  };
 
   Engine.prototype.genericSheet = function () {
     if (this.genericCss === null) this.genericCss = chunkCss(this.css.g.filter(s => !this.genericExc.has(s)));

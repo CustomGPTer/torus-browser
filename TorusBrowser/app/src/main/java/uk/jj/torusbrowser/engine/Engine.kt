@@ -40,6 +40,8 @@ import java.util.concurrent.ConcurrentHashMap
 object Engine {
     private const val TAG = "TorusEngine"
     const val SHIELDS_ID = "shields@torusapps.com"
+    /** Must match assets/shields/manifest.json, and goes up with every change to Shields. */
+    const val SHIELDS_VERSION = "1.0.8"
 
     lateinit var runtime: GeckoRuntime
         private set
@@ -52,6 +54,18 @@ object Engine {
     var ready by mutableStateOf(false)
         private set
     var rules by mutableIntStateOf(0)
+        private set
+    /** True when the running lists are incomplete (a list couldn't be read, or the build failed). */
+    var degraded by mutableStateOf(false)
+        private set
+    /** Lists that should be running and aren't. */
+    var missingLists by mutableStateOf<List<String>>(emptyList())
+        private set
+    /** The level the running lists were built for. */
+    var builtLevel by mutableStateOf("")
+        private set
+    /** The built-in Shields version that is actually running (checked against this app's copy). */
+    var shieldsVersion by mutableStateOf("")
         private set
 
     /** Messages from Shields: "blocked", "tally", "cleaned", "claimed", "listsUpdated"… */
@@ -271,8 +285,21 @@ object Engine {
         override fun onPortMessage(message: Any, p: WebExtension.Port) {
             val o = message as? JSONObject ?: return
             when (o.optString("type")) {
-                "ready", "engine" -> { rules = o.optInt("rules"); ready = true; if (o.has("ms")) Log.i(TAG, "Shields lists ready: $rules rules in ${o.optLong("ms")} ms") }
-                "hello" -> sendConfig()
+                "ready", "engine" -> {
+                    rules = o.optInt("rules"); ready = true
+                    degraded = o.optBoolean("degraded")
+                    builtLevel = o.optString("level")
+                    missingLists = o.optJSONArray("missing")?.let { a -> (0 until a.length()).map { a.getString(it) } } ?: emptyList()
+                    if (o.has("version")) shieldsVersion = o.optString("version")
+                    if (o.has("ms")) Log.i(TAG, "Shields lists ready: $rules rules in ${o.optLong("ms")} ms (degraded: $degraded)")
+                }
+                "hello", "configured" -> {
+                    val v = o.optString("version")
+                    if (v.isNotEmpty()) shieldsVersion = v
+                    // An old copy of Shields left running after an update would miss newer checks.
+                    if (v.isNotEmpty() && v != SHIELDS_VERSION) Log.w(TAG, "Shields $v running, $SHIELDS_VERSION expected")
+                    if (o.optString("type") == "hello") sendConfig()
+                }
             }
             val id = o.optString("id")
             if (id.isNotEmpty()) waiting.remove(id)?.complete(o)
@@ -282,11 +309,19 @@ object Engine {
         override fun onDisconnect(p: WebExtension.Port) { if (port === p) port = null }
     }
 
-    /** Runs [block] once Shields+ is running, so no page loads before blocking is in place (gives up waiting after 8 s). */
+    /**
+     * Runs [block] once Shields+ is running, so no page loads before blocking is in place. After 8 s
+     * it goes ahead, except with "Only browse with a VPN" and no VPN: then it keeps waiting, because
+     * Shields is what holds pages back.
+     */
     fun afterShields(block: () -> Unit) {
         if (port != null) { block(); return }
         scope.launch {
             withTimeoutOrNull(8000) { while (port == null) kotlinx.coroutines.delay(50) }
+            if (port == null && NetWatch.mustHold()) {
+                uk.jj.torusbrowser.engine.Prompts.toast("Waiting for a VPN before loading pages")
+                while (port == null && NetWatch.mustHold()) kotlinx.coroutines.delay(250)
+            }
             block()
         }
     }
@@ -311,7 +346,8 @@ object Engine {
     var torNonce = "a"
     val torTabIds = HashSet<Int>()
     val bypassHosts = HashSet<String>()
-    var vpnUp = true
+    /** Unknown counts as "no VPN" until the network has been looked at. */
+    var vpnUp = false
     var metered = false
 
     fun sendConfig() {
@@ -320,7 +356,7 @@ object Engine {
         val dataSaver = when (s.dataSaver) { "always" -> true; "mobile" -> metered; else -> false }
         val cfg = JSONObject()
             .put("level", s.shieldsLevel)
-            .put("siteOff", JSONArray(s.siteOff.toList()))
+            .put("siteOff", JSONArray((s.siteOff + Tabs.sessionSiteOff).toList()))
             .put("cosmetic", s.cosmetic)
             .put("cleanLinks", s.cleanLinks)
             .put("skipAmp", s.skipAmp)

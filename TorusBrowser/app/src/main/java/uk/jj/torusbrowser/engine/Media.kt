@@ -23,7 +23,12 @@ object Media {
         private set
     var subtitle by mutableStateOf("")
         private set
-    val privateTab get() = tab?.isPrivate == true
+    /**
+     * Whether the media playing (or last played) is from a private or Tor tab. Kept until the
+     * playback service has finished, so the final notification is private too.
+     */
+    var privateTab = false
+        private set
     var pipAspect: Pair<Int, Int>? = null
 
     fun delegate(t: BrowserTab) = object : MediaSession.Delegate {
@@ -34,13 +39,12 @@ object Media {
         }
         override fun onMetadata(session: GeckoSession, mediaSession: MediaSession, meta: MediaSession.Metadata) {
             t.mediaTitle = meta.title ?: ""
-            if (tab === t) { title = meta.title ?: t.title; subtitle = meta.artist ?: t.host; refresh() }
+            if (tab === t) { label(t, meta.title ?: t.title, meta.artist ?: t.host); refresh() }
         }
         override fun onPlay(session: GeckoSession, mediaSession: MediaSession) {
             t.media = mediaSession; t.mediaPlaying = true
             tab = t; playing = true
-            title = t.mediaTitle.ifBlank { t.title }
-            subtitle = t.host
+            label(t, t.mediaTitle.ifBlank { t.title }, t.host)
             refresh()
         }
         override fun onPause(session: GeckoSession, mediaSession: MediaSession) {
@@ -54,6 +58,14 @@ object Media {
         override fun onFullscreen(session: GeckoSession, mediaSession: MediaSession, enabled: Boolean, meta: MediaSession.ElementMetadata?) {
             pipAspect = if (enabled && meta != null && meta.width > 0 && meta.height > 0) meta.width.toInt() to meta.height.toInt() else null
         }
+    }
+
+    // Private and Tor media never put the page's title or site on the lock screen, in the
+    // notification or on Bluetooth devices.
+    private fun label(t: BrowserTab, realTitle: String, realSub: String) {
+        privateTab = t.isPrivate
+        if (t.isPrivate) { title = if (t.isTor) "Tor tab" else "Private tab"; subtitle = "Playing in Torus Browser" }
+        else { title = realTitle; subtitle = realSub }
     }
 
     fun control(cmd: String) {
@@ -90,5 +102,8 @@ object Media {
     }
 
     /** Called by the service when it stops itself (for example from its Close button). */
-    fun serviceStopped() { serviceOn = false }
+    fun serviceStopped() {
+        serviceOn = false
+        if (tab == null) { privateTab = false; title = ""; subtitle = "" }
+    }
 }

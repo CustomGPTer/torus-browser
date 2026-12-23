@@ -39,7 +39,13 @@ const state = {
   port: null,
   pending: [],
   readyWaiters: [],
+  // What the running engine was built from, so the app can show partial protection.
+  built: { level: '', missing: [], degraded: false, error: '' },
+  privateTabs: new Set(),     // tabs known to be private or Tor (never counted in the saved report)
+  normalTabs: new Set(),      // tabs known to be normal
 };
+
+const VERSION = (browser.runtime.getManifest && browser.runtime.getManifest().version) || '';
 
 const ALLOWED_SCHEMES = /^(moz-extension|data|blob|about|resource|chrome|view-source|file|javascript):/i;
 
@@ -49,7 +55,7 @@ function connect() {
     state.port = browser.runtime.connectNative('browser');
     state.port.onMessage.addListener(onAppMessage);
     state.port.onDisconnect.addListener(() => { state.port = null; setTimeout(connect, 1000); });
-    post({ type: 'hello' });
+    post({ type: 'hello', version: VERSION });
   } catch (e) {
     state.port = null;
     setTimeout(connect, 2000);
@@ -71,7 +77,7 @@ async function onAppMessage(msg) {
       state.torTabs = new Set((state.config.torTabs || []).map(Number));
       await browser.storage.local.set({ torTabs: [...state.torTabs], level: state.config.level });
       if (state.config.level !== before && state.ready) await buildEngine();
-      post({ type: 'configured', level: state.config.level });
+      post({ type: 'configured', level: state.config.level, version: VERSION });
       break;
     }
     case 'torTab': {
@@ -80,7 +86,23 @@ async function onAppMessage(msg) {
       break;
     }
     case 'updateLists':
-      updateLists(true).then(r => post({ type: 'listsUpdated', result: r }));
+      // The reply carries the request's id, so the app reports the real outcome.
+      updateLists(true).then(r => post({ type: 'listsUpdated', id: msg.id, result: r }))
+        .catch(e => post({ type: 'listsUpdated', id: msg.id, result: { updated: 0, failed: -1, error: String(e) } }));
+      break;
+    case 'reset':
+      // Burn: drop everything kept in memory for the session.
+      for (const k in dayCounts) delete dayCounts[k];
+      dirtyTabs.clear();
+      articles.clear();
+      state.bypass.clear();
+      state.tabs.clear();
+      state.privateTabs.clear();
+      state.normalTabs.clear();
+      post({ type: 'reset', id: msg.id });
+      break;
+    case 'forgetArticles':
+      articles.clear();
       break;
     case 'listInfo':
       post({ type: 'listInfo', id: msg.id, info: await listInfo() });
@@ -102,7 +124,7 @@ async function onAppMessage(msg) {
       break;
     case 'popupCheck': {
       await waitReady();
-      post({ type: 'popupCheck', id: msg.id, block: popupBlock(msg.url, msg.opener, Number(msg.tabId)) });
+      post({ type: 'popupCheck', id: msg.id, block: popupBlock(msg.url, msg.opener, Number(msg.tabId), !!msg.private) });
       break;
     }
     case 'storeArticle':
@@ -134,43 +156,125 @@ async function getList(l) {
   return l.bundled ? bundled(l.id) : null;
 }
 
+// Builds the engine for the level the app asked for. A list that can't be read is reported
+// (partial protection) instead of silently leaving gaps, the last good engine is kept if the
+// build fails, and a level change that arrives during the build is built straight after.
+let building = null;
 async function buildEngine() {
-  const cat = await loadCatalogue();
-  if (!state.psl) state.psl = new F.Psl(await (await fetch(browser.runtime.getURL('lists/psl.json'))).json());
-  const parts = [];
-  for (const l of listsForLevel(cat, state.config.level)) {
-    const c = await getList(l);
-    if (c) parts.push(c);
-  }
+  if (building) { building.again = true; return building.done; }
+  const job = { again: false, done: null };
+  building = job;
+  job.done = (async () => {
+    try {
+      do {
+        job.again = false;
+        await buildOnce(state.config.level);
+      } while (job.again || state.built.level !== state.config.level);
+    } finally { building = null; }
+  })();
+  return job.done;
+}
+
+async function buildOnce(level) {
   const t0 = Date.now();
-  state.engine = parts.length ? new F.Engine(F.merge(parts), state.psl) : null;
-  post({ type: 'engine', rules: state.engine ? state.engine.netCount : 0, ms: Date.now() - t0, level: state.config.level });
+  const missing = [];
+  let error = '';
+  try {
+    const cat = await loadCatalogue();
+    if (!state.psl) {
+      try { state.psl = new F.Psl(await (await fetch(browser.runtime.getURL('lists/psl.json'))).json()); }
+      catch (e) { missing.push('psl'); error = 'public suffix list: ' + e; }
+    }
+    const parts = [];
+    for (const l of listsForLevel(cat, level)) {
+      let c = null;
+      try { c = await getList(l); } catch (e) { c = null; }
+      if (c && c.net) parts.push(c);
+      else if (l.bundled) missing.push(l.id);   // a list that should be there and isn't
+    }
+    if (level === 'off') { state.engine = null; }
+    else if (parts.length && state.psl) state.engine = new F.Engine(F.merge(parts), state.psl);
+    else if (!state.engine) state.engine = null; // nothing usable: keep fail-safe blocking below
+    // else: keep the last good engine
+  } catch (e) {
+    error = String(e);
+  }
+  state.built = { level, missing, degraded: level !== 'off' && (missing.length > 0 || !state.engine || !!error), error };
+  post({ type: 'engine', rules: state.engine ? state.engine.netCount : 0, ms: Date.now() - t0, level,
+        missing, degraded: state.built.degraded, error, version: VERSION });
+}
+
+// A downloaded list must look like the kind of list it claims to be before it can replace one.
+function plausibleList(text, kind, prevRules) {
+  const head = text.slice(0, 2000).toLowerCase();
+  if (/<\s*(!doctype|html|head|body|script)\b/.test(head)) return 'looks like a web page';
+  if (text.indexOf('\u0000') >= 0) return 'binary data';
+  const lines = text.split('\n').slice(0, 400).map(l => l.trim()).filter(l => l && !l.startsWith('!') && !l.startsWith('#'));
+  if (!lines.length) return 'no rules';
+  // Filter lines have no spaces or angle brackets (except cosmetic selectors and hosts lines).
+  const filterLike = lines.filter(l => /#[@?$]?#/.test(l) || /^(0\.0\.0\.0|127\.0\.0\.1|::1?)\s+\S+$/.test(l) || /^[^\s<>"']+$/.test(l)).length;
+  if (filterLike / lines.length < 0.6) return 'not in a filter list format';
+  return '';
 }
 
 async function updateLists(force) {
   const cat = await loadCatalogue();
   const meta = (await browser.storage.local.get('listsChecked')).listsChecked || 0;
-  const stale = await anyStale(cat);
-  if (!force && !stale && (!state.config.listUpdates || Date.now() - meta < 24 * 3600 * 1000)) return { skipped: true };
+  // With daily updates off nothing is fetched unless the user taps Update now. Lists saved in an
+  // old format are covered by the bundled copies until then (getList).
+  if (!force && (!state.config.listUpdates || Date.now() - meta < 24 * 3600 * 1000)) return { skipped: true };
+  if (state.config.vpnBlock) return { updated: 0, failed: 0, skipped: true, vpn: true };
   let updated = 0, failed = 0;
+  const errors = {};
   for (const l of listsForLevel(cat, 'aggressive')) {
     try {
       const res = await fetch(l.url, { cache: 'no-store', credentials: 'omit', referrerPolicy: 'no-referrer' });
-      if (!res.ok) { failed++; continue; }
+      if (!res.ok) { failed++; errors[l.id] = 'HTTP ' + res.status; continue; }
+      const type = (res.headers.get('content-type') || '').toLowerCase();
+      if (type.indexOf('text/html') >= 0) { failed++; errors[l.id] = 'web page, not a list'; continue; }
       const text = await res.text();
-      if (text.length < 1000) { failed++; continue; }
+      if (text.length < 1000) { failed++; errors[l.id] = 'too short'; continue; }
+      const prev = (await browser.storage.local.get('list:' + l.id))['list:' + l.id] || (l.bundled ? await bundled(l.id) : null);
+      const why = plausibleList(text, l.kind, prev ? prev.rules : 0);
+      if (why) { failed++; errors[l.id] = why; continue; }
       const c = F.compileList(text, l.kind);
-      if (c.rules < 50) { failed++; continue; }
+      if (c.rules < 50) { failed++; errors[l.id] = 'too few rules'; continue; }
+      // A list that suddenly lost most of its rules is more likely broken than improved.
+      if (prev && prev.rules > 1000 && c.rules < prev.rules * 0.5) { failed++; errors[l.id] = 'lost ' + Math.round(100 - 100 * c.rules / prev.rules) + '% of its rules'; continue; }
+      // Spot checks: a working ads or trackers list still blocks what it blocked before.
+      if (!checkCandidate(c, l, prev)) { failed++; errors[l.id] = 'failed the spot checks'; continue; }
       c.updated = new Date().toISOString();
       await browser.storage.local.set({ ['list:' + l.id]: c });
       updated++;
-    } catch (e) { failed++; }
+    } catch (e) { failed++; errors[l.id] = String(e).slice(0, 80); }
   }
-  await browser.storage.local.set({ listsChecked: Date.now() });
+  const now = Date.now();
+  await browser.storage.local.set({ listsChecked: now, ...(updated ? { listsUpdated: now } : {}) });
   if (updated) await buildEngine();
-  return { updated, failed, at: Date.now() };
+  return { updated, failed, errors, at: now };
 }
 
+// The new copy must still block a few addresses the current copy blocks.
+function checkCandidate(c, l, prev) {
+  if (!prev || !prev.net || !state.psl) return true;
+  const SAMPLES = {
+    ads: ['https://securepubads.g.doubleclick.net/tag/js/gpt.js', 'https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js'],
+    trackers: ['https://www.google-analytics.com/analytics.js', 'https://connect.facebook.net/en_US/fbevents.js'],
+  };
+  const urls = SAMPLES[l.kind];
+  if (!urls) return true;
+  try {
+    const before = new F.Engine(F.merge([prev]), state.psl);
+    const after = new F.Engine(F.merge([c]), state.psl);
+    for (const url of urls) {
+      const req = { url, type: 'script', host: F.hostOf(url), ctxHost: 'example.org', topHost: 'example.org' };
+      if (before.match(req) && !after.match(req)) return false;
+    }
+  } catch (e) { return false; }
+  return true;
+}
+
+// eslint-disable-next-line no-unused-vars
 async function anyStale(cat) {
   for (const l of listsForLevel(cat, 'aggressive')) {
     const key = 'list:' + l.id;
@@ -185,10 +289,13 @@ async function listInfo() {
   const out = [];
   for (const l of cat.lists) {
     const c = await getList(l);
-    out.push({ id: l.id, name: l.name, kind: l.kind, level: l.level, rules: c ? c.rules : 0, updated: c ? c.updated : null });
+    out.push({ id: l.id, name: l.name, kind: l.kind, level: l.level, bundled: !!l.bundled, have: !!c,
+               rules: c ? c.rules : 0, updated: c ? c.updated : null });
   }
-  const checked = (await browser.storage.local.get('listsChecked')).listsChecked || 0;
-  return { lists: out, checked, active: state.engine ? state.engine.netCount : 0 };
+  const got = await browser.storage.local.get(['listsChecked', 'listsUpdated']);
+  return { lists: out, checked: got.listsChecked || 0, succeeded: got.listsUpdated || 0,
+           active: state.engine ? state.engine.netCount : 0, level: state.built.level,
+           missing: state.built.missing, degraded: state.built.degraded };
 }
 
 // ---- Helpers --------------------------------------------------------------------
@@ -230,14 +337,30 @@ function tabStats(tabId) {
 let flushTimer = 0;
 const dirtyTabs = new Set();
 const dayCounts = {};
+// Learns whether a tab is private from the request itself. Tor tabs are private too.
+function noteMode(tabId, incognito) {
+  if (tabId < 0 || typeof incognito !== 'boolean') return;
+  if (incognito) { state.privateTabs.add(tabId); state.normalTabs.delete(tabId); }
+  else if (!state.torTabs.has(tabId)) { state.normalTabs.add(tabId); }
+}
+// Only blocks in tabs known to be normal go into the saved Privacy Report. Private, Tor and
+// tabs we can't place are counted live for the tab only, never saved.
+function savedForReport(tabId, incognito) {
+  if (incognito === true || state.privateTabs.has(tabId) || state.torTabs.has(tabId)) return false;
+  if (incognito === false) return true;
+  return state.normalTabs.has(tabId);
+}
 function recordBlock(d, kind, host, top) {
   if (d.tabId < 0) return;
+  noteMode(d.tabId, d.incognito);
   const t = tabInfo(d.tabId);
   t.count++;
   t.kinds[kind] = (t.kinds[kind] || 0) + 1;
   t.hosts[host] = (t.hosts[host] || 0) + 1;
-  const k = kind + '|' + (top || '');
-  dayCounts[k] = (dayCounts[k] || 0) + 1;
+  if (savedForReport(d.tabId, d.incognito)) {
+    const k = kind + '|' + (top || '');
+    dayCounts[k] = (dayCounts[k] || 0) + 1;
+  }
   dirtyTabs.add(d.tabId);
   if (!flushTimer) flushTimer = setTimeout(flush, 400);
 }
@@ -265,7 +388,7 @@ function waitReady() {
 // ---- Pop-ups ------------------------------------------------------------------------
 // The app asks before a page's new window appears (and while that window first loads).
 // Returns the list kind that blocks it, or '' to let it open.
-function popupBlock(url, opener, tabId) {
+function popupBlock(url, opener, tabId, isPrivate) {
   if (!/^https?:/i.test(url || '')) return '';
   const cfg = state.config;
   if (cfg.level === 'off' || !state.engine) return '';
@@ -275,7 +398,7 @@ function popupBlock(url, opener, tabId) {
   if (!host || host === top) return '';
   const f = state.engine.match({ url, type: 'popup', host, ctxHost: top || host, topHost: top });
   if (!f) return '';
-  if (tabId >= 0) recordBlock({ tabId }, f.k, host, top);
+  if (tabId >= 0) recordBlock({ tabId, incognito: typeof isPrivate === 'boolean' ? isPrivate : undefined }, f.k, host, top);
   return f.k || 'ads';
 }
 
@@ -297,12 +420,17 @@ function decide(d) {
   const isMain = d.type === 'main_frame';
   const host = hostOf(d.url);
   const top = topHostFor(d);
+  noteMode(d.tabId, d.incognito);
   // A brand-new window that another page sends somewhere (pop-up ads often open blank first,
   // then point the new window at the advert): check the address against the pop-up rules.
   if (isMain && d.tabId >= 0 && !state.tabs.has(d.tabId) && /^https?:/i.test(d.originUrl || '')) {
     const why = popupBlock(d.url, d.originUrl, -1);
     if (why) {
-      post({ type: 'popupBlocked', url: d.url, opener: d.originUrl, kind: why });
+      // The app is told exactly which window was stopped (and which tab opened it), so it never
+      // has to guess and can't close the wrong tab.
+      const tabId = d.tabId;
+      const tell = openerTabId => post({ type: 'popupBlocked', url: d.url, opener: d.originUrl, kind: why, tabId, openerTabId });
+      try { browser.tabs.get(tabId).then(t => tell(t && t.openerTabId >= 0 ? t.openerTabId : -1), () => tell(-1)); } catch (e) { tell(-1); }
       return { cancel: true };
     }
   }
@@ -314,7 +442,8 @@ function decide(d) {
   const off = siteIsOff(top);
   if (isMain && !off) {
     if (cfg.cleanLinks || cfg.skipAmp) {
-      const cleaned = C.clean(d.url, { bounce: cfg.cleanLinks || cfg.skipAmp });
+      // Each switch does only its own job.
+      const cleaned = C.clean(d.url, { bounce: !!cfg.cleanLinks, strip: !!cfg.cleanLinks, amp: !!cfg.skipAmp });
       if (cleaned && cleaned !== d.url) {
         post({ type: 'cleaned', tabId: d.tabId, from: d.url, to: cleaned });
         recordBlock(d, 'links', host, host);
@@ -334,7 +463,7 @@ function decide(d) {
   const f = eng.match({ url: d.url, type: d.type, host, ctxHost: hostOf(d.documentUrl || d.originUrl || '') || top, topHost: top });
   if (!f) return {};
   if (isMain) {
-    if (state.bypass.has(host)) return {};
+    if (state.bypass.has(d.tabId + '|' + host)) return {};
     // Pages on a list open a warning instead of a dead end.
     return { redirectUrl: BLOCK_PAGE + '?why=' + (f.k === 'malware' ? 'malware' : 'list') + '&k=' + f.k + '&u=' + encodeURIComponent(d.url) };
   }
@@ -391,10 +520,13 @@ function hello(msg, sender, tabId) {
   const top = msg.top ? host : (state.tabs.get(tabId) || {}).top || host;
   const off = siteIsOff(top) || state.config.level === 'off';
   const tor = state.torTabs.has(tabId);
+  if (sender.tab) noteMode(tabId, !!sender.tab.incognito);
   const reply = {
     tabId, tor, off,
     cookieReject: state.config.cookieReject && !off,
     skipAmp: state.config.skipAmp && !off,
+    // Embedded frames ask for their own generic hiding rules once their content is there.
+    frameCosmetic: !off && sender.frameId !== 0 && state.config.cosmetic && !!state.engine && /^https?:/.test(msg.url),
   };
   if (!off && state.config.cosmetic && state.engine && /^https?:/.test(msg.url)) {
     const css = state.engine.cosmeticFor(host, sender.frameId === 0);
@@ -422,12 +554,26 @@ browser.runtime.onMessage.addListener((msg, sender) => {
   if (msg.type === 'torStatus') return Promise.resolve({ ready: state.config.torReady });
   if (msg.type === 'article') return Promise.resolve(articles.get(msg.key) || null);
   if (msg.type === 'proceed') {
-    state.bypass.add(hostOf(msg.url));
-    post({ type: 'bypass', host: hostOf(msg.url) });
+    // "Open anyway" on a warning holds for this tab only, until the tab closes.
+    state.bypass.add(tabId + '|' + hostOf(msg.url));
+    post({ type: 'bypass', host: hostOf(msg.url), tabId });
     return Promise.resolve({ ok: true });
   }
   if (msg.type === 'bannerRejected') {
-    recordBlock({ tabId }, 'cookies', hostOf(msg.url), hostOf(msg.url));
+    // A banner Shields had already hidden is answered too, but only a rejection the page
+    // visibly acted on counts as one.
+    if (msg.hidden) return;
+    recordBlock({ tabId, incognito: sender.tab ? !!sender.tab.incognito : undefined }, 'cookies', hostOf(msg.url), hostOf(msg.url));
+    return;
+  }
+  if (msg.type === 'frameIds') {
+    // An embedded frame lists its ids and classes; it gets only the generic hiding rules that apply.
+    if (tabId < 0 || !state.engine || !state.config.cosmetic || state.config.level === 'off') return;
+    const host = hostOf(msg.url);
+    const top = (state.tabs.get(tabId) || {}).top || host;
+    if (siteIsOff(top)) return;
+    const css = state.engine.genericForFrame(host, msg.ids, msg.classes);
+    if (css) browser.tabs.insertCSS(tabId, { code: css, frameId: sender.frameId, cssOrigin: 'user' }).catch(() => {});
     return;
   }
 });
@@ -485,7 +631,12 @@ async function pageMedia(tabId) {
   } catch (e) { return []; }
 }
 
-browser.tabs.onRemoved.addListener(id => { state.tabs.delete(id); });
+browser.tabs.onRemoved.addListener(id => {
+  state.tabs.delete(id);
+  state.privateTabs.delete(id);
+  state.normalTabs.delete(id);
+  for (const k of [...state.bypass]) if (k.startsWith(id + '|')) state.bypass.delete(k);
+});
 
 // ---- Start ----------------------------------------------------------------------------
 (async function start() {
@@ -496,7 +647,8 @@ browser.tabs.onRemoved.addListener(id => { state.tabs.delete(id); });
   try { await buildEngine(); } catch (e) { post({ type: 'error', where: 'engine', message: String(e) }); }
   state.ready = true;
   for (const w of state.readyWaiters.splice(0)) w();
-  post({ type: 'ready', rules: state.engine ? state.engine.netCount : 0 });
+  post({ type: 'ready', rules: state.engine ? state.engine.netCount : 0, level: state.built.level,
+         missing: state.built.missing, degraded: state.built.degraded, version: VERSION });
   setTimeout(() => updateLists(false).then(r => post({ type: 'listsUpdated', result: r })).catch(() => {}), 30000);
   browser.alarms.create('lists', { periodInMinutes: 360 });
   browser.alarms.onAlarm.addListener(a => { if (a.name === 'lists') updateLists(false).then(r => post({ type: 'listsUpdated', result: r })).catch(() => {}); });

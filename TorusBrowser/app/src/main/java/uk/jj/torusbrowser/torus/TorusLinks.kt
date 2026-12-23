@@ -36,6 +36,8 @@ object TorusLinks {
         }.getOrNull()
 
     private fun get(url: String): ByteArray {
+        // "Only browse with a VPN" covers the update check too.
+        check(!uk.jj.torusbrowser.engine.NetWatch.mustHold())
         val c = URL(url).openConnection() as HttpURLConnection
         c.connectTimeout = 10_000; c.readTimeout = 15_000
         try {

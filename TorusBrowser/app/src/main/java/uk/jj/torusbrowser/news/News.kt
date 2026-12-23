@@ -69,6 +69,8 @@ object News {
     }
 
     private fun fetch(s: NewsSource): List<NewsItem> {
+        // "Only browse with a VPN" covers the news feed too.
+        if (uk.jj.torusbrowser.engine.NetWatch.mustHold()) return emptyList()
         val c = URL(s.url).openConnection() as HttpURLConnection
         c.connectTimeout = 8000; c.readTimeout = 10000
         c.setRequestProperty("User-Agent", "Mozilla/5.0 (Android) TorusBrowser")

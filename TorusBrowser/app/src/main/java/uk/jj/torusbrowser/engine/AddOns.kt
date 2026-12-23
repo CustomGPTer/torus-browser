@@ -39,22 +39,38 @@ object AddOns {
                 extension: WebExtension, permissions: Array<String>, origins: Array<String>, dataCollection: Array<String>,
             ): GeckoResult<WebExtension.PermissionPromptResponse> {
                 val r = GeckoResult<WebExtension.PermissionPromptResponse>()
-                val list = describe(permissions.toList(), origins.toList())
-                Prompts.show(Ask.AddOn(Tabs.current, extension.metaData.name ?: "This add-on", list) { yes ->
+                val list = describe(permissions.toList(), origins.toList(), dataCollection.toList())
+                Prompts.show(Ask.AddOn(null, extension.metaData.name ?: "This add-on", list) { yes ->
                     r.complete(WebExtension.PermissionPromptResponse(yes, false, false))
                 })
                 return r
             }
-            override fun onUpdatePrompt(ext: WebExtension, a: Array<String>, b: Array<String>, c: Array<String>) = GeckoResult.fromValue(org.mozilla.geckoview.AllowOrDeny.ALLOW)
-            override fun onOptionalPrompt(ext: WebExtension, a: Array<String>, b: Array<String>, c: Array<String>) = GeckoResult.fromValue(org.mozilla.geckoview.AllowOrDeny.ALLOW)
+            // More access for an add-on (in an update, or asked for while it runs) is never given
+            // without asking: every new permission, site and kind of data is listed, and closing
+            // the question says no.
+            override fun onUpdatePrompt(ext: WebExtension, perms: Array<String>, origins: Array<String>, data: Array<String>): GeckoResult<org.mozilla.geckoview.AllowOrDeny> =
+                askMore(ext, "Allow ${ext.metaData.name ?: "this add-on"} more access?", perms, origins, data)
+            override fun onOptionalPrompt(ext: WebExtension, perms: Array<String>, origins: Array<String>, data: Array<String>): GeckoResult<org.mozilla.geckoview.AllowOrDeny> =
+                askMore(ext, "${ext.metaData.name ?: "An add-on"} is asking for more access", perms, origins, data)
         })
         refresh()
     }
 
-    private fun describe(perms: List<String>, origins: List<String>): List<String> {
+    private fun askMore(ext: WebExtension, title: String, perms: Array<String>, origins: Array<String>, data: Array<String>): GeckoResult<org.mozilla.geckoview.AllowOrDeny> {
+        val r = GeckoResult<org.mozilla.geckoview.AllowOrDeny>()
+        val list = describe(perms.toList(), origins.toList(), data.toList())
+        if (list.isEmpty()) return GeckoResult.fromValue(org.mozilla.geckoview.AllowOrDeny.DENY)
+        Prompts.show(Ask.AddOn(null, ext.metaData.name ?: "This add-on", list, title) { yes ->
+            r.complete(if (yes) org.mozilla.geckoview.AllowOrDeny.ALLOW else org.mozilla.geckoview.AllowOrDeny.DENY)
+        })
+        return r
+    }
+
+    /** Every permission, every site and every kind of data, in plain words (unknown ones by name). */
+    private fun describe(perms: List<String>, origins: List<String>, data: List<String> = emptyList()): List<String> {
         val out = ArrayList<String>()
         if (origins.any { it == "<all_urls>" || it.startsWith("*://*/") || it == "*://*/*" }) out += "Read and change everything on every website"
-        else if (origins.isNotEmpty()) out += "Read and change data on: " + origins.take(4).joinToString(", ") { it.removePrefix("*://").removeSuffix("/*") }
+        else for (o in origins) out += "Read and change data on " + o.removePrefix("*://").removeSuffix("/*")
         val names = mapOf(
             "tabs" to "See your open tabs", "history" to "Read your history", "bookmarks" to "Read and change bookmarks",
             "downloads" to "Download files", "webRequest" to "Watch your web traffic", "webRequestBlocking" to "Block or change web traffic",
@@ -62,7 +78,14 @@ object AddOns {
             "nativeMessaging" to "Talk to other apps", "privacy" to "Change privacy settings", "proxy" to "Route your traffic", "geolocation" to "Know your location",
             "notifications" to "Show notifications", "management" to "Manage other add-ons", "browsingData" to "Clear browsing data", "webNavigation" to "See where you go",
         )
-        for (p in perms) names[p]?.let { out += it }
+        for (p in perms) out += names[p] ?: "Use the \"$p\" permission"
+        val dataNames = mapOf(
+            "authenticationInfo" to "sign-in details", "bookmarksInfo" to "bookmarks", "browsingActivity" to "browsing activity",
+            "financialAndPaymentInfo" to "payment details", "healthInfo" to "health information", "locationInfo" to "location",
+            "personalCommunications" to "messages", "personallyIdentifyingInfo" to "personal details", "searchTerms" to "searches",
+            "websiteActivity" to "website activity", "websiteContent" to "website content", "technicalAndInteraction" to "technical and interaction data",
+        )
+        for (d in data) if (d != "none") out += "Collect and send your " + (dataNames[d] ?: d)
         return out.distinct()
     }
 

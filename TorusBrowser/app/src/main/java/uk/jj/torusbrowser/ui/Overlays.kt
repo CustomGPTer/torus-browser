@@ -74,6 +74,8 @@ import uk.jj.torusbrowser.data.SearchEngines
 import uk.jj.torusbrowser.engine.AddOns
 import uk.jj.torusbrowser.engine.Prompts
 import uk.jj.torusbrowser.engine.TabKind
+import uk.jj.torusbrowser.engine.Engine
+import kotlinx.coroutines.launch
 import uk.jj.torusbrowser.engine.Tabs
 import uk.jj.torusbrowser.ui.theme.Amber
 import uk.jj.torusbrowser.ui.theme.Coral
@@ -95,12 +97,14 @@ fun BurnOverlay() {
         Sounds.burn(ctx)
         if (TorusApp.instance.settings.haptics) haptic.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.LongPress)
         t.animateTo(0.6f, tween(950, easing = LinearEasing))
-        Tabs.burn()
+        // Finishes only once every part of the wipe has really completed.
+        val r = Tabs.burn()
         Tabs.create(TabKind.NORMAL)
         UiState.home()
         t.animateTo(1f, tween(900, easing = LinearEasing))
         UiState.burning = false
-        Prompts.toast("Everything's gone. Fresh start.")
+        if (r.failed.isEmpty()) Prompts.toast("Wiped: tabs, history, cookies, site data, cache, downloads list and Privacy Report. Bookmarks, passwords and Playlist kept.", long = true)
+        else Prompts.toast("Burn didn't finish: " + r.failed.joinToString(" and ") + ". It will finish next time the browser opens.", long = true)
     }
     val v = t.value
     val dark = Color(0xFF0B0716)
@@ -183,6 +187,29 @@ fun LockScreen(activity: MainActivity) {
             Text("Torus Browser is locked", color = Color.White, style = MaterialTheme.typography.titleLarge)
             Spacer(Modifier.height(24.dp))
             GradientButton("Unlock", icon = Icons.Rounded.Lock) { activity.unlock() }
+            // If the phone can't confirm it's you (no screen lock any more), the lock never just opens.
+            // You can set a screen lock, or wipe everything first and carry on without the lock.
+            val problem = activity.lockProblem()
+            if (problem != null) {
+                Spacer(Modifier.height(16.dp))
+                Text(problem, color = Color.White.copy(alpha = 0.75f), style = MaterialTheme.typography.bodyMedium,
+                    textAlign = androidx.compose.ui.text.style.TextAlign.Center, modifier = Modifier.padding(horizontal = 32.dp))
+                Spacer(Modifier.height(12.dp))
+                androidx.compose.material3.TextButton({
+                    runCatching { activity.startActivity(android.content.Intent(android.provider.Settings.ACTION_SECURITY_SETTINGS)) }
+                }) { Text("Open Android security settings", color = Color(0xFFC4B5FD)) }
+                androidx.compose.material3.TextButton({
+                    val sc = TorusApp.instance.settings
+                    Engine.scope.launch {
+                        Tabs.burn()
+                        Tabs.create(TabKind.NORMAL)
+                        UiState.home()
+                        sc.lockApp = false; sc.lockPrivate = false
+                        UiState.locked = false
+                        Prompts.toast("Everything was wiped and the app lock is off", long = true)
+                    }
+                }) { Text("Burn everything and turn the lock off", color = Color(0xFFFDA29B)) }
+            }
         }
     }
 }

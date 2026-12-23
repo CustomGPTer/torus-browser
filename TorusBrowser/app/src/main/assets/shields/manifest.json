@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "name": "Torus Shields",
-  "version": "1.0.0",
+  "version": "1.0.8",
   "description": "Torus Browser's built-in protection.",
   "browser_specific_settings": {
     "gecko": { "id": "shields@torusapps.com" }

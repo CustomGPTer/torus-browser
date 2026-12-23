@@ -105,6 +105,20 @@
     return false;
   }
 
+  // Google's and ampproject's AMP caches: the publisher's own page instead ("Skip AMP pages").
+  function unAmp(u) {
+    const host = u.hostname.toLowerCase();
+    // Google AMP cache: https://www.google.com/amp/s/example.com/page
+    if (/(^|\.)google\.[a-z.]+$/.test(host) && u.pathname.startsWith('/amp/s/')) return 'https://' + u.pathname.slice(7) + u.search;
+    // ampproject cache: https://example-com.cdn.ampproject.org/c/s/example.com/page
+    if (host.endsWith('.cdn.ampproject.org')) {
+      const m = /^\/[a-z]\/s\/(.+)$/.exec(u.pathname);
+      if (m) return 'https://' + m[1] + u.search;
+    }
+    return null;
+  }
+
+  // Redirect trackers ("Clean links").
   function unbounce(u) {
     const host = u.hostname.toLowerCase();
     for (const b of BOUNCES) {
@@ -116,26 +130,28 @@
         if (/^https?:\/\//i.test(v)) return v;
       }
     }
-    // Google AMP cache: https://www.google.com/amp/s/example.com/page
-    if (/(^|\.)google\.[a-z.]+$/.test(host) && u.pathname.startsWith('/amp/s/')) return 'https://' + u.pathname.slice(7) + u.search;
-    // ampproject cache: https://example-com.cdn.ampproject.org/c/s/example.com/page
-    if (host.endsWith('.cdn.ampproject.org')) {
-      const m = /^\/[a-z]\/s\/(.+)$/.exec(u.pathname);
-      if (m) return 'https://' + m[1] + u.search;
-    }
     return null;
   }
 
-  /** Returns the cleaned address, or null if nothing changed. */
+  /**
+   * Returns the cleaned address, or null if nothing changed.
+   * opts.bounce: skip redirect trackers; opts.strip: remove tracking codes; opts.amp: leave AMP caches.
+   * Each is on unless set to false, so "Clean links" and "Skip AMP pages" work on their own.
+   */
   function clean(url, opts) {
     opts = opts || {};
     let u;
     try { u = new URL(url); } catch (e) { return null; }
     if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
+    if (opts.amp !== false) {
+      const target = unAmp(u);
+      if (target) return clean(target, opts) || target;
+    }
     if (opts.bounce !== false) {
       const target = unbounce(u);
       if (target) return clean(target, opts) || target;
     }
+    if (opts.strip === false) return null;
     const a = stripParams(u);
     const b = stripPath(u);
     if (!a && !b) return null;

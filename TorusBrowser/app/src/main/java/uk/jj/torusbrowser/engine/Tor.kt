@@ -107,11 +107,41 @@ object Tor {
         Engine.sendConfig()
     }
 
-    /** New circuits for every site in Tor tabs. */
-    fun newIdentity() {
+    /**
+     * Asks Tor for new circuits for every site in Tor tabs, and says whether Tor did it. This
+     * changes the route only: cookies, sign-ins and open pages stay (see [freshSession]).
+     */
+    suspend fun newCircuits(): Boolean {
+        if (state != State.READY) return false
+        val ok = withContext(Dispatchers.IO) {
+            runCatching { val c = service?.torControlConnection ?: return@runCatching false; c.signal("NEWNYM"); true }.getOrDefault(false)
+        }
+        if (ok) { Engine.torNonce = java.lang.Long.toString(System.nanoTime(), 36); Engine.sendConfig() }
+        return ok
+    }
+
+    /** Requests new circuits and tells the user what actually happened. */
+    fun requestNewCircuits(after: (() -> Unit)? = null) {
+        Engine.scope.launch {
+            val ok = newCircuits()
+            Prompts.toast(
+                when {
+                    ok -> "New Tor circuits. Cookies and sign-ins in Tor tabs stay until you close them."
+                    state != State.READY -> "Tor isn't connected yet, so no new circuits were made"
+                    else -> "Tor didn't make new circuits. Try again."
+                }, long = !ok,
+            )
+            if (ok) after?.invoke()
+        }
+    }
+
+    /** A fresh Tor session: closes every Tor tab (their cookies and sign-ins go with them) and new circuits for the next. */
+    fun freshSession() {
+        for (t in Tabs.tabs.filter { it.isTor }) Tabs.close(t, remember = false)
         Engine.torNonce = java.lang.Long.toString(System.nanoTime(), 36)
         Engine.sendConfig()
         Engine.scope.launch(Dispatchers.IO) { runCatching { service?.torControlConnection?.signal("NEWNYM") } }
+        Prompts.toast("Tor tabs closed. The next Tor tab starts fresh.")
     }
 
     /** Stops Tor a minute after the last Tor tab closes (so a quick re-open is instant). */

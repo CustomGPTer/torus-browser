@@ -38,9 +38,26 @@ object SearchEngines {
 
     fun byId(id: String): SearchEngine = all.firstOrNull { it.id == id } ?: all[0]
 
+    /** The built-in engine with this id, or null (for "custom"). */
+    fun find(id: String): SearchEngine? = all.firstOrNull { it.id == id }
+
+    /** A custom search address must be HTTPS and say where the words go (%s). */
+    fun validCustom(t: String): Boolean {
+        val u = runCatching { Uri.parse(t.replace("%s", "x")) }.getOrNull() ?: return false
+        return t.contains("%s") && u.scheme == "https" && !u.host.isNullOrBlank() && u.host!!.contains('.')
+    }
+
+    /** Where a custom search goes (shown before it's used). */
+    fun customHost(s: Settings): String = runCatching { Uri.parse(s.customSearch.replace("%s", "x")).host }.getOrNull().orEmpty()
+
     fun searchUrl(s: Settings, words: String): String {
         val q = Uri.encode(words)
-        if (s.searchEngine == "custom" && s.customSearch.contains("%s")) return s.customSearch.replace("%s", q)
+        if (s.searchEngine == "custom") {
+            if (validCustom(s.customSearch)) return s.customSearch.replace("%s", q)
+            // Never sent somewhere else without saying: the search waits until the address is fixed.
+            uk.jj.torusbrowser.engine.Prompts.toast("Your custom search address needs to start with https:// and include %s. Fix it in Settings › Search.", long = true)
+            return ""
+        }
         return byId(s.searchEngine).search.replace("%s", q)
     }
 
@@ -59,7 +76,7 @@ object SearchEngines {
     /** The search words, when [url] is a results page of the chosen engine (shown in the bar instead of the address). */
     fun wordsFrom(s: Settings, url: String): String? = runCatching {
         val u = Uri.parse(url)
-        val eng = byId(s.searchEngine)
+        val eng = find(s.searchEngine) ?: return null
         val tmpl = Uri.parse(eng.search.replace("%s", "X"))
         if (u.host != tmpl.host || u.path != tmpl.path) return null
         val key = tmpl.queryParameterNames.firstOrNull { tmpl.getQueryParameter(it) == "X" } ?: return null

@@ -3,6 +3,8 @@
 // Forks must keep the torusapps.com credit. See NOTICE.
 package uk.jj.torusbrowser.data
 
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
 import android.content.ContentValues
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
@@ -25,18 +27,37 @@ data class DayStat(val day: String, val kind: String, val n: Long)
 data class SiteStat(val site: String, val n: Long)
 
 /** The browser's own on-phone database: history, bookmarks, downloads, Playlist and the Privacy Report counts. */
-class Db(context: Context) : SQLiteOpenHelper(context, "torus.db", null, 1) {
+class Db(context: Context) : SQLiteOpenHelper(context, "torus.db", null, 2) {
+
+    /** Goes up whenever history changes, so screens that show it (like Top sites) read it again. */
+    var historyEpoch by androidx.compose.runtime.mutableIntStateOf(0)
+        private set
+    private fun historyChanged() { android.os.Handler(android.os.Looper.getMainLooper()).post { historyEpoch++ } }
 
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL("CREATE TABLE history(url TEXT PRIMARY KEY, title TEXT, visits INTEGER, last INTEGER)")
         db.execSQL("CREATE INDEX history_last ON history(last)")
+        createVisits(db)
         db.execSQL("CREATE TABLE bookmarks(id INTEGER PRIMARY KEY AUTOINCREMENT, url TEXT, title TEXT, folder TEXT, created INTEGER)")
         db.execSQL("CREATE TABLE stats(day TEXT, kind TEXT, site TEXT, n INTEGER, PRIMARY KEY(day, kind, site))")
         db.execSQL("CREATE TABLE downloads(id INTEGER PRIMARY KEY AUTOINCREMENT, url TEXT, name TEXT, mime TEXT, size INTEGER, done INTEGER, uri TEXT, status INTEGER, created INTEGER)")
         db.execSQL("CREATE TABLE playlist(id INTEGER PRIMARY KEY AUTOINCREMENT, src TEXT, title TEXT, page TEXT, file TEXT, size INTEGER, kind TEXT, created INTEGER)")
     }
 
-    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {}
+    // One row per visit, so deleting a time range removes only the visits in it.
+    private fun createVisits(db: SQLiteDatabase) {
+        db.execSQL("CREATE TABLE IF NOT EXISTS visits(url TEXT, at INTEGER)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS visits_at ON visits(at)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS visits_url ON visits(url)")
+    }
+
+    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        if (oldVersion < 2) {
+            createVisits(db)
+            // Older history knows only each page's latest visit.
+            db.execSQL("INSERT INTO visits(url, at) SELECT url, last FROM history")
+        }
+    }
 
     // ---- History ---------------------------------------------------------------
     fun visit(url: String, title: String) {
@@ -48,6 +69,8 @@ class Db(context: Context) : SQLiteOpenHelper(context, "torus.db", null, 1) {
         if (st.executeUpdateDelete() == 0) {
             db.execSQL("INSERT OR IGNORE INTO history(url, title, visits, last) VALUES(?, ?, 1, ?)", arrayOf<Any>(url, title, now))
         }
+        db.execSQL("INSERT INTO visits(url, at) VALUES(?, ?)", arrayOf<Any>(url, now))
+        historyChanged()
     }
 
     fun setTitle(url: String, title: String) {
@@ -77,8 +100,35 @@ class Db(context: Context) : SQLiteOpenHelper(context, "torus.db", null, 1) {
             }
         }
 
-    fun deleteHistory(url: String) { writableDatabase.delete("history", "url = ?", arrayOf(url)) }
-    fun clearHistory(since: Long = 0) { writableDatabase.delete("history", "last >= ?", arrayOf(since.toString())) }
+    fun deleteHistory(url: String) {
+        val db = writableDatabase
+        db.delete("history", "url = ?", arrayOf(url))
+        db.delete("visits", "url = ?", arrayOf(url))
+        historyChanged()
+    }
+
+    /**
+     * Deletes the visits from [since] on. A page also visited earlier keeps its earlier visits
+     * (its count and last-visit time are worked out again); a page with none left goes.
+     */
+    fun clearHistory(since: Long = 0) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            if (since <= 0) { db.delete("history", null, null); db.delete("visits", null, null) }
+            else {
+                db.delete("visits", "at >= ?", arrayOf(since.toString()))
+                db.execSQL("DELETE FROM history WHERE last >= ? AND url NOT IN (SELECT url FROM visits)", arrayOf<Any>(since))
+                db.execSQL(
+                    "UPDATE history SET last = (SELECT MAX(at) FROM visits WHERE visits.url = history.url), " +
+                        "visits = (SELECT COUNT(*) FROM visits WHERE visits.url = history.url) WHERE last >= ?",
+                    arrayOf<Any>(since),
+                )
+            }
+            db.setTransactionSuccessful()
+        } finally { db.endTransaction() }
+        historyChanged()
+    }
 
     // ---- Bookmarks -------------------------------------------------------------
     fun bookmarks(folder: String? = null): List<Bookmark> {
@@ -187,6 +237,12 @@ class Db(context: Context) : SQLiteOpenHelper(context, "torus.db", null, 1) {
 
     fun wipeAll() {
         val db = writableDatabase
-        for (t in listOf("history", "bookmarks", "stats", "downloads", "playlist")) db.delete(t, null, null)
+        for (t in listOf("history", "visits", "bookmarks", "stats", "downloads", "playlist")) db.delete(t, null, null)
+        historyChanged()
+    }
+
+    /** Downloads left "in progress" by an app that was closed: marked failed, with their part-written files. */
+    fun interruptedDownloads(): List<DownloadItem> = readableDatabase.query("downloads", null, "status = 0", null, null, null, null).use { c ->
+        buildList { while (c.moveToNext()) add(DownloadItem(c.getLong(0), c.getString(1), c.getString(2), c.getString(3) ?: "", c.getLong(4), c.getLong(5), c.getString(6) ?: "", c.getInt(7), c.getLong(8))) }
     }
 }

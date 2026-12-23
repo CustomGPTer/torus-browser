@@ -85,7 +85,17 @@ import uk.jj.torusbrowser.ui.theme.Violet
 
 @Composable
 fun Dialogs(activity: MainActivity) {
-    val a = Prompts.queue.firstOrNull() ?: return
+    if (UiState.crashNote) { CrashNoteDialog(activity); return }
+    if (UiState.locked) return
+    // Only a request from the tab on screen (or from the app itself) is shown; others wait their turn.
+    val cur = Tabs.current
+    val a = Prompts.queue.firstOrNull { it.tab == null || it.tab === cur } ?: return
+    // Each request gets fresh fields: nothing typed or ticked for one site carries into the next.
+    androidx.compose.runtime.key(a) { AskView(activity, a) }
+}
+
+@Composable
+private fun AskView(activity: MainActivity, a: Ask) {
     fun done() = Prompts.done(a)
     when (a) {
         is Ask.Alert -> Simple(a.title, a.message, "OK", null, { a.done(); done() }, { a.done(); done() })
@@ -102,7 +112,11 @@ fun Dialogs(activity: MainActivity) {
         is Ask.PickLogin -> PickAsk(a) { done() }
         is Ask.AddOn -> AddOnAsk(a) { done() }
         is Ask.Download -> Simple(
-            "Download ${a.name}?", "${formatBytes(a.size)} · ${a.mime}\nSaved to your Downloads folder.", "Download", "Cancel",
+            "Download ${a.name}?",
+            (if (a.size >= 0) formatBytes(a.size) + " · " else "") + a.mime + "\n" +
+                if (a.tab?.isPrivate == true) "Saved to your phone's shared Downloads folder, where other apps and the files app can see it. It stays after this ${if (a.tab.isTor) "Tor" else "private"} tab closes and isn't added to the downloads list."
+                else "Saved to your Downloads folder.",
+            "Download", "Cancel",
             { a.done(true); done() }, { a.done(false); done() }, Icons.Rounded.Download,
         )
         is Ask.Menu -> ContextMenu(activity, a) { done() }
@@ -222,15 +236,15 @@ private fun AddOnAsk(a: Ask.AddOn, done: () -> Unit) {
     AlertDialog(
         onDismissRequest = { a.done(false); done() }, containerColor = T.tone.surface, shape = RoundedCornerShape(26.dp),
         icon = { Icon(Icons.Rounded.Extension, null, tint = Violet) },
-        title = { Text("Add ${a.name}?", color = T.tone.ink) },
+        title = { Text(a.title ?: "Add ${a.name}?", color = T.tone.ink) },
         text = {
-            Column(Modifier.verticalScroll(rememberScrollState())) {
-                Text("It will be able to:", color = T.tone.muted)
+            Column(Modifier.heightIn(max = 440.dp).verticalScroll(rememberScrollState())) {
+                Text(if (a.title != null) "It is asking to also be able to:" else "It will be able to:", color = T.tone.muted)
                 for (p in a.permissions) Text("•  $p", color = T.tone.ink, modifier = Modifier.padding(top = 6.dp))
                 Text("\nAdd-ons aren't checked by Torus. Only add ones you trust.", color = Amber, style = MaterialTheme.typography.bodySmall)
             }
         },
-        confirmButton = { TextButton({ a.done(true); done() }) { Text("Add", color = Violet) } },
+        confirmButton = { TextButton({ a.done(true); done() }) { Text(if (a.title != null) "Allow" else "Add", color = Violet) } },
         dismissButton = { TextButton({ a.done(false); done() }) { Text("Cancel", color = T.tone.muted) } },
     )
 }
@@ -255,16 +269,21 @@ private fun ContextMenu(activity: MainActivity, a: Ask.Menu, done: () -> Unit) {
                 modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp),
             )
             if (link != null) {
-                MenuRow(Icons.AutoMirrored.Rounded.OpenInNew, "Open in new tab") { Tabs.create(tab?.kind ?: TabKind.NORMAL, link, select = false, opener = tab); Prompts.toast("Opened in a new tab", "Switch") { Tabs.tabs.lastOrNull()?.let { Tabs.select(it) } }; done() }
+                MenuRow(Icons.AutoMirrored.Rounded.OpenInNew, "Open in new tab") {
+                    val made = Tabs.create(tab?.kind ?: TabKind.NORMAL, link, select = false, opener = tab)
+                    // Switch goes to exactly the tab just opened, if it's still open.
+                    Prompts.toast("Opened in a new tab", "Switch") { if (made in Tabs.tabs) Tabs.select(made) else Prompts.toast("That tab was closed") }
+                    done()
+                }
                 if (tab?.kind != TabKind.PRIVATE) MenuRow(Icons.Rounded.VisibilityOff, "Open in private tab") { Tabs.create(TabKind.PRIVATE, link, opener = tab); done() }
                 if (tab?.kind != TabKind.TOR) MenuRow(TorOnion, "Open in Tor tab", TorGreen) { Tabs.create(TabKind.TOR, link, opener = tab); done() }
                 MenuRow(Icons.Rounded.ContentCopy, "Copy clean link") { copy(Cleaner.clean(link), "Link"); done() }
                 MenuRow(Icons.Rounded.Share, "Share link") { activity.share(Cleaner.clean(link)); done() }
-                if (tab?.isTor != true) MenuRow(Icons.Rounded.Download, "Download link") { Downloads.fetch(link, tab?.isPrivate == true); done() }
+                if (tab?.isTor != true) MenuRow(Icons.Rounded.Download, "Download link") { Downloads.fetch(link, tab?.isPrivate == true, tab); done() }
             }
             if (src != null && e.type == ContextElement.TYPE_IMAGE) {
                 MenuRow(Icons.Rounded.Image, "Open image in new tab") { Tabs.create(tab?.kind ?: TabKind.NORMAL, src, opener = tab); done() }
-                if (tab?.isTor != true) MenuRow(Icons.Rounded.Download, "Save image") { Downloads.fetch(src, tab?.isPrivate == true); done() }
+                if (tab?.isTor != true) MenuRow(Icons.Rounded.Download, "Save image") { Downloads.fetch(src, tab?.isPrivate == true, tab); done() }
                 MenuRow(Icons.Rounded.ContentCopy, "Copy image address") { copy(src, "Image address"); done() }
             }
             if (src != null && (e.type == ContextElement.TYPE_VIDEO || e.type == ContextElement.TYPE_AUDIO)) {
@@ -304,4 +323,32 @@ fun ToastHost() {
             }
         }
     }
+}
+
+/** The note from the last unexpected close: shown first, copied only if you choose, deleted when you like. */
+@Composable
+private fun CrashNoteDialog(activity: MainActivity) {
+    val ctx = LocalContext.current
+    val note = remember { uk.jj.torusbrowser.data.CrashNote.peek(ctx) }
+    if (note == null) { LaunchedEffect(Unit) { UiState.crashNote = false }; return }
+    AlertDialog(
+        onDismissRequest = { UiState.crashNote = false }, containerColor = T.tone.surface, shape = RoundedCornerShape(26.dp),
+        title = { Text("Last unexpected close", color = T.tone.ink) },
+        text = {
+            Column {
+                Text("Kept only on this phone, with web addresses and other personal details taken out. Copy it to pass it on, or delete it.", color = T.tone.muted, style = MaterialTheme.typography.bodySmall)
+                Spacer(Modifier.size(8.dp))
+                Text(note, color = T.tone.ink, style = MaterialTheme.typography.bodySmall, fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
+                    modifier = Modifier.heightIn(max = 300.dp).verticalScroll(rememberScrollState()))
+            }
+        },
+        confirmButton = { TextButton({
+            val clip = ClipData.newPlainText("Torus Browser crash details", note)
+            clip.description.extras = android.os.PersistableBundle().apply { putBoolean("android.content.extra.IS_SENSITIVE", true) }
+            (ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(clip)
+            Prompts.toast("Copied")
+            UiState.crashNote = false
+        }) { Text("Copy", color = Violet) } },
+        dismissButton = { TextButton({ uk.jj.torusbrowser.data.CrashNote.clear(ctx); UiState.crashNote = false; Prompts.toast("Deleted") }) { Text("Delete", color = T.tone.muted) } },
+    )
 }

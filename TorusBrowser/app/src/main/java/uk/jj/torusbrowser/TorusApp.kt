@@ -37,7 +37,24 @@ class TorusApp : Application() {
         Engine.runtime.autocompleteStorageDelegate = LoginStore
         NetWatch.start(this)
         AddOns.init()
+        uk.jj.torusbrowser.engine.Downloads.reconcile()
+        migrateSiteSwitches()
         Engine.scope.launch { Engine.events.collect { Tabs.onShieldsEvent(it) } }
+    }
+
+    /**
+     * 1.0.8: site switches are now keyed by the public suffix list. A switch saved for a shared
+     * hosting suffix (like "pages.dev" for one.pages.dev) reached every site on it, so it is removed.
+     */
+    private fun migrateSiteSwitches() {
+        val s = settings
+        if (s.pslMigrated) return
+        fun clean(set: Set<String>) = set.filterNot { uk.jj.torusbrowser.engine.PublicSuffix.isSuffix(it) }.toSet()
+        s.siteOff = clean(s.siteOff)
+        s.keepSites = clean(s.keepSites)
+        s.autoplayAllowed = clean(s.autoplayAllowed)
+        s.visitedSites = if (s.forgetByDefault) s.visitedSites else emptySet()
+        s.pslMigrated = true
     }
 
     companion object {

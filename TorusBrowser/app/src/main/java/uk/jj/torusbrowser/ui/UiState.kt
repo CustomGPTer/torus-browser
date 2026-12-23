@@ -32,6 +32,23 @@ object UiState {
     var opening by mutableStateOf(true)
     var siteSettingsHost by mutableStateOf("")
     var bookmarkEdit by mutableStateOf<String?>(null)
+    /** The list of pop-ups stopped on this page (opened from the count beside the shield). */
+    var popups by mutableStateOf(false)
+    /** The crash note preview (Settings › About, or the start-up notice). */
+    var crashNote by mutableStateOf(false)
+    /** Back opened the tab view because the page had nowhere to go back to: one more Back leaves. */
+    var exitArmed = false
+    /** Goes up when the app goes to the background, so revealed passwords are hidden again. */
+    var hideSecrets by mutableStateOf(0)
+
+    /** Burn, after a confirmation unless the user chose instant Burn. */
+    fun askBurn() {
+        val s = uk.jj.torusbrowser.TorusApp.instance.settings
+        if (!s.burnConfirm) { burning = true; return }
+        uk.jj.torusbrowser.engine.Prompts.show(uk.jj.torusbrowser.engine.Ask.Confirm(null, "Burn everything?",
+            "Closes every tab and deletes history, cookies, site data, cache, the downloads list and the Privacy Report. Bookmarks, passwords and Playlist stay.",
+            "Burn", "Cancel") { b -> if (b == 0) burning = true })
+    }
 
     fun go(s: Screen) {
         if (screen == s) return
@@ -47,6 +64,8 @@ object UiState {
     /** Returns false when there is nothing to go back to (the browser handles back itself). */
     fun back(): Boolean {
         when {
+            popups -> { popups = false; return true }
+            crashNote -> { crashNote = false; return true }
             command -> { command = false; return true }
             menu -> { menu = false; return true }
             shield -> { shield = false; return true }

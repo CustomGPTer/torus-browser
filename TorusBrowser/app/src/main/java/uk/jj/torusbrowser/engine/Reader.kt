@@ -16,6 +16,9 @@ import java.util.Locale
 /** Reader mode (a clean article view) and Read aloud (the phone's own voice, nothing sent anywhere). */
 object Reader {
     private val texts = HashMap<String, Pair<String, String>>()   // key -> (text, lang)
+    private val textOwner = HashMap<String, Long>()                // key -> tab id
+    /** The tab being read aloud (speech stops if a private one closes). */
+    private var speakingTab: Long = -1
     private var tts: TextToSpeech? = null
     var speaking by mutableStateOf(false)
         private set
@@ -38,6 +41,7 @@ object Reader {
             val id = r?.optString("id") ?: ""
             if (r == null || !r.optBoolean("ok")) { done(false); return@launch }
             texts[id] = (r.optString("title") + ".\n\n" + r.optString("text")) to r.optString("lang")
+            textOwner[id] = tab.id
             val theme = TorusApp.instance.settings.readerTheme
             val source = tab.url
             tab.session.loadUri(Engine.shieldsBase + "reader.html?k=" + id + "&theme=" + theme)
@@ -48,6 +52,7 @@ object Reader {
 
     /** Read aloud from Reader (key) or the current page's text. */
     fun speak(tab: BrowserTab, key: String?) {
+        speakingTab = tab.id
         val stored = key?.let { texts[it] }
         if (stored != null) { start(stored.first, stored.second, tab.title); return }
         Engine.scope.launch {
@@ -100,6 +105,22 @@ object Reader {
     fun stop() {
         tts?.stop(); tts?.shutdown(); tts = null
         speaking = false; paused = false
+        parts = emptyList()
+    }
+
+    /** A private tab closed: its articles leave memory and reading it aloud stops. */
+    fun forgetTab(tab: BrowserTab) {
+        val keys = textOwner.filterValues { it == tab.id }.keys
+        for (k in keys) { texts.remove(k); textOwner.remove(k) }
+        if (speakingTab == tab.id) { stop(); speakingTitle = ""; speakingTab = -1 }
+        Engine.post(org.json.JSONObject().put("type", "forgetArticles"))
+    }
+
+    /** Burn: every article kept for Reader goes. */
+    fun forgetAll() {
+        texts.clear(); textOwner.clear()
+        speakingTitle = ""; speakingTab = -1
+        Engine.post(org.json.JSONObject().put("type", "forgetArticles"))
     }
 
     private fun split(text: String): List<String> {

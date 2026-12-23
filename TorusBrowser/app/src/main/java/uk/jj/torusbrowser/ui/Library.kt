@@ -130,7 +130,7 @@ fun BookmarksScreen(activity: MainActivity) {
         else Group(Modifier.padding(top = 8.dp)) {
             for (b in shown) {
                 Row(
-                    Modifier.fillMaxWidth().combinedClickable(onClick = { activity.openInApp(b.url) }, onLongClick = { edit = b }).padding(horizontal = 14.dp, vertical = 11.dp),
+                    Modifier.fillMaxWidth().combinedClickable(onClick = { activity.openFromLibrary(b.url) }, onLongClick = { edit = b }).padding(horizontal = 14.dp, vertical = 11.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     SiteTile(host(b.url), 38.dp, 12.dp)
@@ -182,7 +182,7 @@ fun HistoryScreen(activity: MainActivity) {
         for ((d, items) in list.groupBy { day.format(Date(it.last)) }) {
             SectionTitle(d)
             Group {
-                for (h in items) Row(Modifier.fillMaxWidth().clickable { activity.openInApp(h.url) }.padding(horizontal = 14.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                for (h in items) Row(Modifier.fillMaxWidth().clickable { activity.openFromLibrary(h.url) }.padding(horizontal = 14.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
                     SiteTile(host(h.url), 34.dp, 10.dp)
                     Spacer(Modifier.width(12.dp))
                     Column(Modifier.weight(1f)) {
@@ -200,9 +200,14 @@ fun HistoryScreen(activity: MainActivity) {
             title = { Text("Clear history", color = T.tone.ink) },
             text = {
                 Column {
-                    for ((label, ms) in listOf("Last hour" to 3600_000L, "Today" to 86_400_000L, "Last 7 days" to 7 * 86_400_000L, "Everything" to Long.MAX_VALUE)) {
+                    // "Today" starts at midnight here; "Last 24 hours" is a rolling day.
+                    val midnight = java.util.Calendar.getInstance().apply {
+                        set(java.util.Calendar.HOUR_OF_DAY, 0); set(java.util.Calendar.MINUTE, 0); set(java.util.Calendar.SECOND, 0); set(java.util.Calendar.MILLISECOND, 0)
+                    }.timeInMillis
+                    val now = System.currentTimeMillis()
+                    for ((label, since) in listOf("Last hour" to now - 3600_000L, "Today" to midnight, "Last 24 hours" to now - 86_400_000L, "Last 7 days" to now - 7 * 86_400_000L, "Everything" to 0L)) {
                         Text(label, color = T.tone.ink, modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).clickable {
-                            db.clearHistory(if (ms == Long.MAX_VALUE) 0 else System.currentTimeMillis() - ms); confirm = false; tick++; Prompts.toast("History cleared")
+                            db.clearHistory(since); confirm = false; tick++; Prompts.toast("History cleared")
                         }.padding(14.dp))
                     }
                 }
@@ -219,7 +224,7 @@ fun DownloadsScreen(activity: MainActivity) {
     val ctx = LocalContext.current
     var list by remember { mutableStateOf<List<DownloadItem>>(emptyList()) }
     var tick by remember { mutableIntStateOf(0) }
-    LaunchedEffect(tick, Downloads.running.size) { list = withContext(Dispatchers.IO) { db.downloads() } }
+    LaunchedEffect(tick, Downloads.running.size, Downloads.epoch) { list = withContext(Dispatchers.IO) { db.downloads() } }
     Page("Downloads", action = { IconButton(onClick = { db.clearDownloads(); tick++ }) { Icon(Icons.Rounded.DeleteSweep, "Clear list", tint = T.tone.ink) } }) {
         if (list.isEmpty()) Empty("No downloads", "Files you download go to your phone's Downloads folder and are listed here.")
         else Group(Modifier.padding(top = 8.dp)) {
@@ -234,12 +239,21 @@ fun DownloadsScreen(activity: MainActivity) {
                     Column(Modifier.weight(1f)) {
                         Text(d.name, color = T.tone.ink, style = MaterialTheme.typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         Text(
-                            when { pct != null -> if (pct >= 0) "$pct%" else "Downloading…"; d.status == 2 -> "Failed"; else -> formatBytes(d.size) + " · " + host(d.url) },
-                            color = T.tone.muted, style = MaterialTheme.typography.bodySmall,
+                            when {
+                                pct != null -> if (pct >= 0) "$pct%" else "Downloading…"
+                                d.status == 2 -> "Didn't finish" + (if (d.url.startsWith("http")) " · tap Retry" else "")
+                                d.status == 0 -> "Interrupted"
+                                else -> formatBytes(d.size) + " · " + host(d.url)
+                            },
+                            color = if (d.status == 2 && pct == null) Coral else T.tone.muted, style = MaterialTheme.typography.bodySmall,
                         )
                         if (pct != null) LinearProgressIndicator(progress = { (pct.coerceAtLeast(0)) / 100f }, color = Violet, modifier = Modifier.fillMaxWidth().padding(top = 4.dp))
                     }
-                    IconButton(onClick = { db.removeDownload(d.id); tick++ }) { Icon(Icons.Rounded.Close, "Remove from list", tint = T.tone.faint) }
+                    when {
+                        pct != null -> TextButton({ Downloads.cancel(d.id) }) { Text("Cancel", color = Coral) }
+                        d.status == 2 && d.url.startsWith("http") -> TextButton({ Downloads.retry(d); tick++ }) { Text("Retry", color = Violet) }
+                    }
+                    IconButton(onClick = { db.removeDownload(d.id); tick++ }, enabled = pct == null) { Icon(Icons.Rounded.Close, "Remove from list", tint = T.tone.faint) }
                 }
             }
         }
@@ -258,18 +272,23 @@ fun PasswordsScreen(activity: MainActivity) {
     var unlocked by remember { mutableStateOf(false) }
     var q by remember { mutableStateOf("") }
     var shown by remember { mutableStateOf<String?>(null) }
+    var problem by remember { mutableStateOf<String?>(null) }
+    // Leaving the app hides the passwords again and asks once more on return.
+    LaunchedEffect(UiState.hideSecrets) { if (unlocked) { unlocked = false; shown = null } }
     fun auth() {
-        val bm = BiometricManager.from(activity)
         val a = BiometricManager.Authenticators.BIOMETRIC_WEAK or BiometricManager.Authenticators.DEVICE_CREDENTIAL
-        if (bm.canAuthenticate(a) != BiometricManager.BIOMETRIC_SUCCESS) { unlocked = true; return }
+        // Shown only after Android confirms it's you; never because the check couldn't run.
+        problem = activity.lockProblem()
+        if (problem != null) return
         BiometricPrompt(activity, ContextCompat.getMainExecutor(activity), object : BiometricPrompt.AuthenticationCallback() {
             override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) { unlocked = true }
         }).authenticate(BiometricPrompt.PromptInfo.Builder().setTitle("Show saved passwords").setAllowedAuthenticators(a).build())
     }
     LaunchedEffect(Unit) { auth() }
     Page("Passwords") {
+        if (pw.unreadable) Note("Your saved passwords couldn't be read just now, so nothing new is saved over them. Try again after unlocking the phone; they haven't been changed.")
         if (!unlocked) {
-            Empty("Passwords are locked", "Unlock with your fingerprint, face or PIN to see them.")
+            Empty("Passwords are locked", problem ?: "Unlock with your fingerprint, face or PIN to see them.")
             Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) { GradientButton("Unlock") { auth() } }
             return@Page
         }

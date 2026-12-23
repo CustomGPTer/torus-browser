@@ -94,7 +94,9 @@ fun BrowserScreen(activity: MainActivity) {
         onDispose { activity.barScroll = null }
     }
     LaunchedEffect(tab, tab?.loading, tab?.isHome) { if (tab?.loading == true || tab?.isHome == true) hidden = 0f; lastY = 0 }
-    val shownPx = if (fullscreen) 0f else barHeightPx - hidden
+    // The bar can get shorter (rotation, split screen, bar moved): the hidden part never exceeds it.
+    LaunchedEffect(barHeightPx, bottom) { hidden = hidden.coerceIn(0f, barHeightPx.coerceAtLeast(0).toFloat()) }
+    val shownPx = if (fullscreen) 0f else (barHeightPx - hidden.coerceAtMost(barHeightPx.toFloat())).coerceAtLeast(0f)
 
     // Tell the engine about the bar. The engine lays pages out as if the bar is fully shown
     // (the bottom `barHeightPx` of the view kept clear), so the clipping is how far the bar has
@@ -160,6 +162,7 @@ fun BrowserScreen(activity: MainActivity) {
         if (UiState.command) CommandBar(activity)
         if (UiState.menu) MenuSheet(activity)
         if (UiState.shield && tab != null) ShieldPanel(activity, tab)
+        if (UiState.popups && tab != null) PopupSheet(tab)
         if (UiState.assistantSheet && tab != null) AssistantSheet(activity, tab)
         AddOns.popup?.let { AddOnPopup(it) }
     }

@@ -6,7 +6,10 @@ package uk.jj.torusbrowser.data
 import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -35,6 +38,12 @@ data class Login(
 class Passwords(context: Context) {
     private val file = File(context.filesDir, "logins.bin")
     val logins = mutableStateListOf<Login>()
+    /** Set when the saved file exists but couldn't be read: then it is never written over. */
+    var unreadable by mutableStateOf(false)
+        private set
+    // Writes happen one at a time, off the main thread.
+    private val writer = java.util.concurrent.Executors.newSingleThreadExecutor { r -> Thread(r, "torus-logins").apply { isDaemon = true } }
+    private val main = android.os.Handler(android.os.Looper.getMainLooper())
 
     init { load() }
 
@@ -54,6 +63,7 @@ class Passwords(context: Context) {
 
     private fun load() {
         if (!file.exists()) return
+        unreadable = false
         runCatching {
             val bytes = file.readBytes()
             val iv = bytes.copyOfRange(0, 12)
@@ -69,21 +79,62 @@ class Passwords(context: Context) {
                     o.optLong("created"), o.optLong("used"),
                 )
             }
+        }.onFailure { e ->
+            // Keep the file exactly as it is (the key may come back, for example after the phone unlocks).
+            unreadable = true
+            android.util.Log.w("TorusPasswords", "saved passwords couldn't be read: ${e.javaClass.simpleName}")
         }
     }
 
-    private fun save() {
-        val arr = JSONArray()
-        for (l in logins) arr.put(JSONObject().apply {
-            put("guid", l.guid); put("origin", l.origin); put("action", l.formActionOrigin ?: ""); put("realm", l.httpRealm ?: "")
-            put("user", l.username); put("pass", l.password); put("created", l.created); put("used", l.used)
-        })
-        val c = Cipher.getInstance("AES/GCM/NoPadding")
-        c.init(Cipher.ENCRYPT_MODE, key())
-        val out = c.iv + c.doFinal(arr.toString().toByteArray(Charsets.UTF_8))
-        val tmp = File(file.parentFile, "logins.tmp")
-        tmp.writeBytes(out)
-        tmp.renameTo(file)
+    /** Tries reading the saved file again (after it couldn't be read). */
+    fun retryLoad(): Boolean { load(); return !unreadable }
+
+    /**
+     * Writes the list on the writer thread and reports whether it is safely on disk. Never runs
+     * while the existing file couldn't be read, so an unreadable store is never replaced by a
+     * partial one; the new file replaces the old one only once it is completely written.
+     */
+    private fun save(done: ((Boolean) -> Unit)? = null) {
+        if (unreadable) { done?.invoke(false); return }
+        val snapshot = logins.toList()
+        writer.execute {
+            val ok = runCatching {
+                val arr = JSONArray()
+                for (l in snapshot) arr.put(JSONObject().apply {
+                    put("guid", l.guid); put("origin", l.origin); put("action", l.formActionOrigin ?: ""); put("realm", l.httpRealm ?: "")
+                    put("user", l.username); put("pass", l.password); put("created", l.created); put("used", l.used)
+                })
+                val c = Cipher.getInstance("AES/GCM/NoPadding")
+                c.init(Cipher.ENCRYPT_MODE, key())
+                val out = c.iv + c.doFinal(arr.toString().toByteArray(Charsets.UTF_8))
+                val tmp = File(file.parentFile, "logins.tmp")
+                java.io.FileOutputStream(tmp).use { fo -> fo.write(out); fo.fd.sync() }
+                java.nio.file.Files.move(tmp.toPath(), file.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING, java.nio.file.StandardCopyOption.ATOMIC_MOVE)
+                file.length() == out.size.toLong()
+            }.getOrDefault(false)
+            if (done != null) main.post { done(ok) }
+        }
+    }
+
+    /** "accounts.example.com" (or "http://example.com:8080" when it isn't plain HTTPS on the usual port). */
+    fun siteLabel(origin: String): String {
+        val u = runCatching { android.net.Uri.parse(origin) }.getOrNull() ?: return origin
+        val host = u.host ?: return origin
+        return if (u.scheme == "https" && (u.port == -1 || u.port == 443)) host else origin
+    }
+
+    /** The saved login for exactly this site (scheme, host and port), realm and username. */
+    fun exact(origin: String, realm: String?, user: String): Login? =
+        logins.firstOrNull { sameOrigin(it.origin, origin) && (it.httpRealm ?: "") == (realm ?: "") && it.username == user }
+
+    private fun sameOrigin(a: String, b: String): Boolean {
+        fun norm(o: String): String {
+            val u = runCatching { android.net.Uri.parse(o) }.getOrNull() ?: return o.lowercase()
+            val scheme = (u.scheme ?: "").lowercase()
+            val port = if (u.port == -1) (if (scheme == "https") 443 else if (scheme == "http") 80 else -1) else u.port
+            return scheme + "://" + (u.host ?: "").lowercase() + ":" + port
+        }
+        return norm(a) == norm(b)
     }
 
     fun forDomain(domain: String): List<Login> {
@@ -94,12 +145,16 @@ class Passwords(context: Context) {
         }
     }
 
-    fun upsert(origin: String, action: String?, realm: String?, user: String, pass: String, guid: String?) {
+    /** Saves or updates one login. Only a login for exactly the same site, realm and username is ever updated. */
+    fun upsert(origin: String, action: String?, realm: String?, user: String, pass: String, guid: String?, done: ((Boolean) -> Unit)? = null) {
+        if (unreadable && !retryLoad()) { done?.invoke(false); return }
         val now = System.currentTimeMillis()
-        val i = logins.indexOfFirst { (guid != null && it.guid == guid) || (it.origin == origin && it.username == user) }
+        val i = logins.indexOfFirst { l ->
+            sameOrigin(l.origin, origin) && (l.httpRealm ?: "") == (realm ?: "") && (l.guid == guid || l.username == user)
+        }
         if (i >= 0) logins[i] = logins[i].copy(password = pass, username = user, formActionOrigin = action ?: logins[i].formActionOrigin, used = now)
-        else logins += Login(guid ?: UUID.randomUUID().toString(), origin, action, realm, user, pass, now, now)
-        save()
+        else logins += Login(UUID.randomUUID().toString(), origin, action, realm, user, pass, now, now)
+        save(done)
     }
 
     fun used(guid: String) {
@@ -107,8 +162,8 @@ class Passwords(context: Context) {
         if (i >= 0) { logins[i] = logins[i].copy(used = System.currentTimeMillis()); save() }
     }
 
-    fun remove(guid: String) { logins.removeAll { it.guid == guid }; save() }
-    fun clear() { logins.clear(); save() }
+    fun remove(guid: String, done: ((Boolean) -> Unit)? = null) { if (unreadable) { done?.invoke(false); return }; logins.removeAll { it.guid == guid }; save(done) }
+    fun clear() { if (unreadable) return; logins.clear(); save() }
 
     companion object { private const val ALIAS = "torus_logins" }
 }

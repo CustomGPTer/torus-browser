@@ -80,6 +80,10 @@ class Settings(context: Context) {
     var lockPrivate by bool("lock_private", false)
     var screenshotsInPrivate by bool("private_screenshots", false)
     var savePasswords by bool("save_passwords", true)
+    /** Ask before Burn (off makes Burn instant). */
+    var burnConfirm by bool("burn_confirm", true)
+    /** Saved site switches were moved to the public suffix list once (1.0.8). */
+    var pslMigrated by bool("psl_migrated", false)
 
     // ---- Extras ----
     var aiEnabled by bool("ai_enabled", false)

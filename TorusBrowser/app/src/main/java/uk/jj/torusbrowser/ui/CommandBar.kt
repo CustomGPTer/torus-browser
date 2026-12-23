@@ -93,7 +93,7 @@ private fun commands(activity: MainActivity): List<Cmd> {
         Cmd(listOf("private", "incognito"), "New private tab") { Tabs.create(TabKind.PRIVATE) },
         Cmd(listOf("tor", "onion"), "New Tor tab") { Tabs.create(TabKind.TOR) },
         Cmd(listOf("new tab"), "New tab") { Tabs.create(TabKind.NORMAL) },
-        Cmd(listOf("burn", "wipe", "clear everything", "panic"), "Burn: close all tabs and wipe everything") { UiState.burning = true },
+        Cmd(listOf("burn", "wipe", "clear everything", "panic"), "Burn: close all tabs and wipe everything") { UiState.askBurn() },
         Cmd(listOf("settings", "options", "preferences"), "Settings") { UiState.go(Screen.Settings) },
         Cmd(listOf("shields", "ad block", "adblock", "trackers"), "Shields+ settings") { UiState.go(Screen.SettingsShields) },
         Cmd(listOf("bookmarks", "favourites", "favorites"), "Bookmarks") { UiState.go(Screen.Bookmarks) },
@@ -107,7 +107,7 @@ private fun commands(activity: MainActivity): List<Cmd> {
         Cmd(listOf("read aloud", "listen", "speak"), "Read this page aloud") { tab()?.let { uk.jj.torusbrowser.engine.Reader.speak(it, null) } },
         Cmd(listOf("find", "search page"), "Find in page") { UiState.find = true },
         Cmd(listOf("desktop"), "Desktop site") { tab()?.let { Tabs.setDesktop(it, !it.desktop) } },
-        Cmd(listOf("new identity", "new tor"), "New Tor identity") { uk.jj.torusbrowser.engine.Tor.newIdentity() },
+        Cmd(listOf("new identity", "new tor", "new circuits"), "Request new Tor circuits") { uk.jj.torusbrowser.engine.Tor.requestNewCircuits() },
         Cmd(listOf("assistant", "ai", "summarise", "summarize"), "Assistant") { UiState.assistantSheet = true },
         Cmd(listOf("default browser"), "Make Torus Browser your default browser") { activity.makeDefaultBrowser() },
     )
@@ -170,7 +170,9 @@ fun CommandBar(activity: MainActivity) {
         }
         suggestions = out
         // Search suggestions are off by default: when on, each letter you type goes to your search engine.
-        remote = if (q.length >= 2 && s.searchSuggestions && tab?.isPrivate != true && !q.contains("://")) withContext(Dispatchers.IO) { fetchSuggestions(s.searchEngine, q) } else emptyList()
+        // Never for a custom engine (it has no suggestion address) or while "Only browse with a VPN" is holding traffic.
+        remote = if (q.length >= 2 && s.searchSuggestions && tab?.isPrivate != true && !q.contains("://") && s.searchEngine != "custom" && !uk.jj.torusbrowser.engine.NetWatch.mustHold())
+            withContext(Dispatchers.IO) { fetchSuggestions(s.searchEngine, q) } else emptyList()
     }
 
     Box(Modifier.fillMaxSize().background(T.tone.bg.copy(alpha = 0.97f))) {
@@ -208,7 +210,7 @@ fun CommandBar(activity: MainActivity) {
                             QuickChip("Tor tab") { UiState.command = false; Tabs.create(TabKind.TOR) }
                             QuickChip("Bookmarks") { UiState.command = false; UiState.go(Screen.Bookmarks) }
                             QuickChip("History") { UiState.command = false; UiState.go(Screen.History) }
-                            QuickChip("Burn") { UiState.command = false; UiState.burning = true }
+                            QuickChip("Burn") { UiState.command = false; UiState.askBurn() }
                         }
                         Spacer(Modifier.height(12.dp))
                         Text("Tip: type a command such as \"private\", \"reader\", \"desktop\" or \"burn\".", color = T.tone.faint, style = MaterialTheme.typography.bodySmall)
@@ -281,7 +283,7 @@ private fun InputRow(value: TextFieldValue, onChange: (TextFieldValue) -> Unit, 
 }
 
 private fun fetchSuggestions(engine: String, q: String): List<String> = runCatching {
-    val e = SearchEngines.byId(engine)
+    val e = SearchEngines.find(engine) ?: return@runCatching emptyList<String>()
     val tmpl = e.suggest ?: return@runCatching emptyList<String>()
     val c = URL(tmpl.replace("%s", android.net.Uri.encode(q))).openConnection() as HttpURLConnection
     c.connectTimeout = 3000; c.readTimeout = 3000

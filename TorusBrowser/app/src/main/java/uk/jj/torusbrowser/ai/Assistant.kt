@@ -11,6 +11,7 @@ import androidx.compose.runtime.setValue
 import com.google.mediapipe.tasks.genai.llminference.LlmInference
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import uk.jj.torusbrowser.TorusApp
@@ -48,7 +49,11 @@ object Assistant {
     var busy by mutableStateOf(false)
         private set
     val chat = mutableStateListOf<Turn>()
+    /** The tab the conversation belongs to: a different tab starts a fresh one. */
+    private var owner: Long = -1L
+    private var ownerPrivate = false
     private var llm: LlmInference? = null
+    @Volatile private var dlConn: HttpURLConnection? = null
     private var loadedPath = ""
     private var dlJob: Job? = null
     private var genJob: Job? = null
@@ -61,7 +66,9 @@ object Assistant {
     }
 
     fun download(m: AiModel, done: (Boolean) -> Unit) {
-        if (downloading != null) return
+        // Only one download at a time, and never while a cancelled one is still winding down.
+        if (downloading != null || dlJob?.isActive == true) return
+        if (uk.jj.torusbrowser.engine.NetWatch.mustHold()) { done(false); return }
         downloading = m.id; progress = 0f
         dlJob = Engine.scope.launch {
             val ok = withContext(Dispatchers.IO) {
@@ -72,7 +79,9 @@ object Assistant {
                     var c: HttpURLConnection
                     var hops = 0
                     while (true) {
+                        ensureActive()
                         c = URL(url).openConnection() as HttpURLConnection
+                        dlConn = c
                         c.instanceFollowRedirects = false
                         c.connectTimeout = 15000; c.readTimeout = 30000
                         if (have > 0) c.setRequestProperty("Range", "bytes=$have-")
@@ -87,6 +96,7 @@ object Assistant {
                             val buf = ByteArray(256 * 1024)
                             var n = have
                             while (true) {
+                                ensureActive()
                                 val k = inp.read(buf); if (k < 0) break
                                 out.write(buf, 0, k); n += k
                                 progress = n.toFloat() / m.size
@@ -94,14 +104,23 @@ object Assistant {
                         }
                     }
                     c.disconnect()
+                    dlConn = null
                     // Check the file is exactly the published model before using it.
                     val md = MessageDigest.getInstance("SHA-256")
-                    part.inputStream().use { inp -> val b = ByteArray(1 shl 20); while (true) { val k = inp.read(b); if (k < 0) break; md.update(b, 0, k) } }
+                    part.inputStream().use { inp -> val b = ByteArray(1 shl 20); while (true) { ensureActive(); val k = inp.read(b); if (k < 0) break; md.update(b, 0, k) } }
                     val hex = md.digest().joinToString("") { "%02x".format(it) }
                     if (hex != m.sha256) { part.delete(); error("checksum") }
+                    ensureActive()
+                    // Swap in the checked file first; the old model is only removed once that worked.
+                    val target = file(m)
+                    val staged = File(dir(), m.id + ".ready")
+                    staged.delete()
+                    check(part.renameTo(staged)) { "rename" }
+                    if (target.exists() && !target.delete()) error("replace")
+                    check(staged.renameTo(target)) { "rename" }
+                    close()
                     for (other in models) if (other.id != m.id) file(other).delete()
-                    part.renameTo(file(m))
-                }.isSuccess
+                }.onFailure { dlConn?.disconnect(); dlConn = null }.isSuccess
             }
             if (ok) { TorusApp.instance.settings.aiModelFile = m.id; TorusApp.instance.settings.aiEnabled = true }
             downloading = null
@@ -109,7 +128,26 @@ object Assistant {
         }
     }
 
-    fun cancelDownload() { dlJob?.cancel(); downloading = null }
+    /** Stops the download: the connection is closed and the job is waited for before another can start. */
+    fun cancelDownload() {
+        val j = dlJob ?: run { downloading = null; return }
+        j.cancel()
+        Thread { runCatching { dlConn?.disconnect() } }.start()
+        Engine.scope.launch { runCatching { j.join() }; downloading = null }
+    }
+
+    init { uk.jj.torusbrowser.engine.NetWatch.whenVpnLost { if (downloading != null) cancelDownload() } }
+
+    /** A private tab closed: its conversation goes with it, and any answer still coming is dropped. */
+    fun forgetTab(tab: uk.jj.torusbrowser.engine.BrowserTab) { if (owner == tab.id) forgetAll() }
+
+    /** Burn, or a private conversation ending: nothing of it stays in memory. */
+    fun forgetAll() {
+        genJob?.cancel(); genJob = null
+        chat.clear()
+        owner = -1L; ownerPrivate = false
+        busy = false
+    }
 
     fun delete() {
         close()
@@ -141,6 +179,13 @@ object Assistant {
         return sb.toString()
     }
 
+    /** The conversation for [tab]: a different tab (or a different kind of tab) starts a new one. */
+    fun useTab(tab: uk.jj.torusbrowser.engine.BrowserTab) {
+        if (owner == tab.id) return
+        if (owner != -1L || chat.isNotEmpty()) forgetAll()
+        owner = tab.id; ownerPrivate = tab.isPrivate
+    }
+
     /** Ask about the page (its text, title and address) or anything else. */
     fun ask(question: String, pageTitle: String, pageText: String) {
         if (busy) return
@@ -154,23 +199,24 @@ object Assistant {
             "Answer clearly and briefly in British English. If the question is about the page, use only the page text below." +
             if (pageText.isNotBlank()) "\n\nPAGE TITLE: $pageTitle\nPAGE TEXT:\n" + pageText.take(budget) else ""
         val p = prompt(system, chat.dropLast(1), 1200)
+        val forOwner = owner
         genJob = Engine.scope.launch {
             withContext(Dispatchers.IO) {
                 runCatching {
                     val l = ensure() ?: error("no model")
                     val f = l.generateResponseAsync(p) { partial, _ ->
                         Engine.scope.launch {
-                            if (idx < chat.size) chat[idx] = Turn(false, (chat[idx].text + partial).replace("<|im_end|>", ""))
+                            if (owner == forOwner && idx < chat.size) chat[idx] = Turn(false, (chat[idx].text + partial).replace("<|im_end|>", ""))
                         }
                     }
                     f.get()
                 }.onFailure { e ->
                     withContext(Dispatchers.Main) {
-                        if (idx < chat.size) chat[idx] = Turn(false, "Sorry, the assistant couldn't answer (${e.message ?: "error"}).")
+                        if (owner == forOwner && idx < chat.size) chat[idx] = Turn(false, "Sorry, the assistant couldn't answer (${e.message ?: "error"}).")
                     }
                 }
             }
-            busy = false
+            if (owner == forOwner) busy = false
         }
     }
 }

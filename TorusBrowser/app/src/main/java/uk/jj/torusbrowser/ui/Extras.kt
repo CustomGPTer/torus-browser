@@ -340,6 +340,10 @@ fun AboutScreen(activity: MainActivity) {
             }
             Divider()
             SettingLink(Icons.Rounded.Code, "Open source (GPL-3.0)", "View source and licence", tint = Cyan) { activity.openInApp(TorusLinks.SOURCE) }
+            if (uk.jj.torusbrowser.data.CrashNote.peek(LocalContext.current) != null) {
+                Divider()
+                SettingLink(Icons.Rounded.Code, "Last unexpected close", "A short note kept on this phone. See, copy or delete it", tint = Coral) { UiState.crashNote = true }
+            }
             Divider()
             SettingLink(Icons.Rounded.Gavel, "Open-source licences", tint = Coral) { UiState.go(Screen.Licences) }
         }
@@ -435,7 +439,9 @@ fun AssistantSheet(activity: MainActivity, tab: BrowserTab) {
                 Engine.ask("text") { put("tabId", tab.extTabId) }?.optJSONObject("text")?.optString("text").orEmpty()
         }
     }
-    fun send(text: String) { if (text.isBlank() || Assistant.busy) return; Assistant.ask(text, tab.title, pageText); q = "" }
+    // The conversation belongs to this tab: another tab (or kind of tab) starts a new one.
+    LaunchedEffect(tab.id) { Assistant.useTab(tab) }
+    fun send(text: String) { if (text.isBlank() || Assistant.busy) return; Assistant.useTab(tab); Assistant.ask(text, tab.title, pageText); q = "" }
     ModalBottomSheet(onDismissRequest = { UiState.assistantSheet = false }, sheetState = sheet, containerColor = T.tone.surface) {
         Column(Modifier.navigationBarsPadding().imePadding().padding(horizontal = 16.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {

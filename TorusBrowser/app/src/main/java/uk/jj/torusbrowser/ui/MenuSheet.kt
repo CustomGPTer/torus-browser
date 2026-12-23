@@ -130,7 +130,8 @@ fun MenuSheet(activity: MainActivity) {
         Column(Modifier.verticalScroll(rememberScrollState()).navigationBarsPadding().padding(bottom = 12.dp)) {
             // Page controls
             Row(Modifier.fillMaxWidth().padding(horizontal = 10.dp), horizontalArrangement = Arrangement.SpaceEvenly) {
-                RoundAction(Icons.AutoMirrored.Rounded.ArrowBack, "Back", tab?.canBack == true) { tab?.session?.goBack(); close() }
+                // The same rule as the phone's Back (history, then the tab that opened this one).
+                RoundAction(Icons.AutoMirrored.Rounded.ArrowBack, "Back", tab?.canBack == true || (tab?.opener != null && tab.opener in Tabs.tabs)) { close(); activity.goBack() }
                 RoundAction(Icons.AutoMirrored.Rounded.ArrowForward, "Forward", tab?.canForward == true) { tab?.session?.goForward(); close() }
                 RoundAction(if (tab?.loading == true && !tab.isHome) Icons.Rounded.Close else Icons.Rounded.Refresh, if (tab?.loading == true && !tab.isHome) "Stop" else "Reload", tab != null && !tab.isHome) {
                     if (tab?.loading == true) tab.session.stop() else tab?.session?.reload(); close()
@@ -161,13 +162,13 @@ fun MenuSheet(activity: MainActivity) {
             if (tab?.isTor == true) {
                 Row(
                     Modifier.padding(horizontal = 16.dp, vertical = 6.dp).fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(T.tone.surface2)
-                        .clickable { Tor.newIdentity(); tab.session.reload(); Prompts.toast("New Tor identity"); close() }.padding(14.dp),
+                        .clickable { close(); Tor.requestNewCircuits { tab.session.reload() } }.padding(14.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Icon(TorOnion, null, tint = TorGreen)
                     Spacer(Modifier.width(10.dp))
                     Column(Modifier.weight(1f)) {
-                        Text("New Tor identity", color = T.tone.ink, style = MaterialTheme.typography.titleSmall)
+                        Text("Request new Tor circuits", color = T.tone.ink, style = MaterialTheme.typography.titleSmall)
                         Text(if (Tor.state == Tor.State.READY) "Connected through Tor" else "Connecting… ${Tor.progress}%", color = T.tone.muted, style = MaterialTheme.typography.bodySmall)
                     }
                 }
@@ -221,7 +222,7 @@ fun MenuSheet(activity: MainActivity) {
             Spacer(Modifier.height(14.dp))
             Row(
                 Modifier.padding(horizontal = 16.dp).fillMaxWidth().height(52.dp).clip(RoundedCornerShape(50))
-                    .background(Brush.horizontalGradient(listOf(Coral, Amber))).clickable { close(); UiState.burning = true },
+                    .background(Brush.horizontalGradient(listOf(Coral, Amber))).clickable { close(); UiState.askBurn() },
                 horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically,
             ) {
                 Icon(Icons.Rounded.LocalFireDepartment, null, tint = Color.White)

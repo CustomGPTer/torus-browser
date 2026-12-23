@@ -15,6 +15,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.ImageBitmap
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -39,6 +41,16 @@ import java.util.concurrent.atomic.AtomicLong
 
 enum class TabKind { NORMAL, PRIVATE, TOR }
 
+/**
+ * A window a page tried to open that was stopped. Kept in memory only, for the page that asked,
+ * until the page changes, the tab closes or Burn. [child] is a window the engine already made that
+ * has no safe address yet (shown only if the user allows it).
+ */
+class BlockedPopup(
+    val id: Long, val url: String?, val host: String, val reason: String,
+    val opener: BrowserTab, val child: BrowserTab? = null,
+)
+
 class BrowserTab(val id: Long, val kind: TabKind, val session: GeckoSession) {
     var url by mutableStateOf("")
     var title by mutableStateOf("")
@@ -46,7 +58,8 @@ class BrowserTab(val id: Long, val kind: TabKind, val session: GeckoSession) {
     var loading by mutableStateOf(false)
     var canBack by mutableStateOf(false)
     var canForward by mutableStateOf(false)
-    var secure by mutableStateOf(true)
+    /** null until the committed page reports its connection (never a lock before that). */
+    var secure by mutableStateOf<Boolean?>(null)
     var certIssuer by mutableStateOf("")
     var blocked by mutableIntStateOf(0)
     var kinds by mutableStateOf<Map<String, Int>>(emptyMap())
@@ -65,6 +78,16 @@ class BrowserTab(val id: Long, val kind: TabKind, val session: GeckoSession) {
     var opener: BrowserTab? = null
     /** A page's new window is checked against the pop-up rules until this time (ms). */
     var popupWatchUntil = 0L
+    /** True while this is a window a page opened that hasn't been approved: not shown anywhere. */
+    var provisional = false
+    /** Goes up each time a new page starts loading in this tab (late answers check it). */
+    var docSerial = 0
+    /** Pop-ups stopped on the page in this tab (in memory only). */
+    val blockedPopups = mutableStateListOf<BlockedPopup>()
+    /** Sites this normal tab has shown (for Forget by default when it closes). */
+    val sites = HashSet<String>()
+    /** True once a web page has actually arrived in this tab. */
+    var committedPage = false
     /** When this tab was made (ms). */
     val createdAt = System.currentTimeMillis()
     /** The article a Reader view was made from (saved instead of the Reader page). */
@@ -104,8 +127,31 @@ object Tabs {
     /** Goes up whenever stored data is wiped, so screens that show it read it again. */
     var dataEpoch by mutableIntStateOf(0)
 
-    /** Hosts the user allowed to open without HTTPS (until the app closes). */
+    /** "tabId|host": a site the user allowed to open without HTTPS, in that tab only (until it closes). */
     val httpAllowed = HashSet<String>()
+
+    /** Windows pages opened that are waiting for a decision. Never shown, counted or saved. */
+    private val provisional = ArrayList<BrowserTab>()
+    private val popupIds = AtomicLong(1)
+
+    /** True while Burn is wiping: nothing is saved and no late answer opens anything. */
+    var wiping = false
+        private set
+
+    // Site switches changed in private and Tor tabs last only for the session (never saved).
+    var sessionSiteOff by mutableStateOf<Set<String>>(emptySet())
+    var sessionJsOff by mutableStateOf<Set<String>>(emptySet())
+    var sessionDesktop by mutableStateOf<Set<String>>(emptySet())
+    var sessionAutoplay by mutableStateOf<Set<String>>(emptySet())
+    fun clearSessionSites() {
+        val hadOff = sessionSiteOff.isNotEmpty()
+        sessionSiteOff = emptySet(); sessionJsOff = emptySet(); sessionDesktop = emptySet(); sessionAutoplay = emptySet()
+        if (hadOff) Engine.sendConfig()
+    }
+    fun siteOff(site: String) = site in settings.siteOff || site in sessionSiteOff
+    fun jsOff(host: String) = host in settings.jsOff || host in sessionJsOff
+    fun desktopSite(host: String) = host in settings.desktopSites || host in sessionDesktop
+    fun autoplayAllowed(site: String) = site in settings.autoplayAllowed || site in sessionAutoplay
 
     /** Hook for the browser screen (attach the view, scroll the bar, PiP). */
     var ui: Ui? = null
@@ -124,7 +170,7 @@ object Tabs {
     fun count(kind: TabKind) = tabs.count { it.kind == kind }
 
     // ---- Create, select, close ---------------------------------------------------
-    fun create(kind: TabKind, url: String? = null, select: Boolean = true, opener: BrowserTab? = null, restore: JSONObject? = null, openNow: Boolean = true): BrowserTab {
+    fun create(kind: TabKind, url: String? = null, select: Boolean = true, opener: BrowserTab? = null, restore: JSONObject? = null, openNow: Boolean = true, visible: Boolean = true): BrowserTab {
         val s = GeckoSessionSettings.Builder()
             .usePrivateMode(kind != TabKind.NORMAL)
             .contextId(if (kind == TabKind.TOR) "torus-tor" else null)
@@ -137,12 +183,14 @@ object Tabs {
         attach(tab)
         // A tab a page opens (new window, link to a new tab) is opened by the engine itself.
         if (openNow) session.open(Engine.runtime)
-        val index = if (opener != null) (tabs.indexOf(opener) + 1).coerceAtMost(tabs.size).let { i ->
-            var j = i
-            while (j < tabs.size && tabs[j].opener === opener) j++
-            j
-        } else tabs.size
-        tabs.add(index, tab)
+        if (!visible) {
+            // A page's new window: kept out of the tab list, the tab count, thumbnails and saving
+            // until it is approved (promote) or dropped (discard).
+            tab.provisional = true
+            provisional += tab
+            return tab
+        }
+        insert(tab, opener)
         if (kind == TabKind.TOR) {
             Tor.start(app)
             Engine.applyLivePrefs(torOpen = true)
@@ -163,7 +211,37 @@ object Tabs {
         return tab
     }
 
+    private fun insert(tab: BrowserTab, opener: BrowserTab?) {
+        val index = if (opener != null && opener in tabs) (tabs.indexOf(opener) + 1).coerceAtMost(tabs.size).let { i ->
+            var j = i
+            while (j < tabs.size && tabs[j].opener === opener) j++
+            j
+        } else tabs.size
+        tabs.add(index, tab)
+    }
+
+    /** Shows a page's new window as a tab. Selected only if the user is still on the page that opened it. */
+    fun promote(tab: BrowserTab, forceSelect: Boolean = false) {
+        if (!tab.provisional) return
+        provisional.remove(tab)
+        tab.provisional = false
+        val opener = tab.opener
+        insert(tab, opener)
+        if (forceSelect || (opener != null && opener === current)) select(tab)
+        saveSoon()
+    }
+
+    /** Drops a page's new window that was never shown. */
+    fun discard(tab: BrowserTab) {
+        if (!provisional.remove(tab)) return
+        tab.provisional = false
+        Prompts.dropFor(tab)
+        if (tab.extTabId >= 0) Engine.torTabIds.remove(tab.extTabId)
+        runCatching { if (tab.session.isOpen) tab.session.close() }
+    }
+
     fun select(tab: BrowserTab) {
+        if (tab.provisional) return
         val prev = current
         if (prev === tab) return
         if (prev != null) {
@@ -182,16 +260,28 @@ object Tabs {
         }
         tab.session.setActive(true)
         tab.session.setFocused(true)
+        // The HTTPS rule follows the tab you're looking at (an HTTP exception is for its own tab).
+        if (tab.url.startsWith("http")) applyHttpPolicy(tab, tab.url)
         saveSoon()
     }
 
     fun close(tab: BrowserTab, remember: Boolean = true) {
+        if (tab.provisional) { discard(tab); return }
         val i = tabs.indexOf(tab)
         if (i < 0) return
         if (remember && tab.kind == TabKind.NORMAL && !tab.isHome) lastClosed = Triple(tab.url, tab.kind, tab.title)
         tabs.removeAt(i)
         Prompts.dropFor(tab)
-        if (tab.extTabId >= 0) Engine.torTabIds.remove(tab.extTabId)
+        dropPopups(tab)
+        if (tab.extTabId >= 0) {
+            Engine.torTabIds.remove(tab.extTabId)
+            Engine.bypassHosts.removeAll { it.startsWith("${tab.extTabId}|") }
+        }
+        httpAllowed.removeAll { it.startsWith("${tab.id}|") }
+        if (tab.isPrivate) {
+            uk.jj.torusbrowser.ai.Assistant.forgetTab(tab)
+            Reader.forgetTab(tab)
+        }
         Media.stop(tab)
         // Take the page off the screen first, then close it.
         runCatching { ui?.release(tab) }
@@ -204,6 +294,7 @@ object Tabs {
             if (next != null) select(next)
         }
         if (tab.kind == TabKind.NORMAL) forgetSite(tab)
+        if (tabs.none { it.isPrivate }) clearSessionSites()
         afterTorChange()
         saveSoon()
     }
@@ -257,22 +348,28 @@ object Tabs {
     /** Per-site JavaScript and desktop mode, set before the page loads. */
     fun applySiteSettings(tab: BrowserTab, url: String) {
         val host = runCatching { Uri.parse(url).host ?: "" }.getOrDefault("").removePrefix("www.")
-        val js = host !in settings.jsOff
+        val js = !jsOff(host)
         if (tab.session.settings.allowJavascript != js) tab.session.settings.allowJavascript = js
-        val desktop = tab.desktop || host in settings.desktopSites
+        val desktop = tab.desktop || desktopSite(host)
         val mode = if (desktop) GeckoSessionSettings.USER_AGENT_MODE_DESKTOP else GeckoSessionSettings.USER_AGENT_MODE_MOBILE
         if (tab.session.settings.userAgentMode != mode) {
             tab.session.settings.userAgentMode = mode
             tab.session.settings.viewportMode = if (desktop) GeckoSessionSettings.VIEWPORT_MODE_DESKTOP else GeckoSessionSettings.VIEWPORT_MODE_MOBILE
         }
-        if (url.startsWith("http://")) {
-            val allow = httpAllowed.contains(host)
-            Engine.runtime.settings.setAllowInsecureConnections(
-                if (allow || !settings.httpsOnly) org.mozilla.geckoview.GeckoRuntimeSettings.ALLOW_ALL else org.mozilla.geckoview.GeckoRuntimeSettings.HTTPS_ONLY,
-            )
-        } else if (settings.httpsOnly) {
-            Engine.runtime.settings.setAllowInsecureConnections(org.mozilla.geckoview.GeckoRuntimeSettings.HTTPS_ONLY)
-        }
+        applyHttpPolicy(tab, url)
+    }
+
+    /**
+     * The engine has one HTTPS-only switch for every tab. An exception the user allowed is for
+     * one site in one tab, so it is only switched off while that tab is loading that site.
+     */
+    private fun applyHttpPolicy(tab: BrowserTab, url: String) {
+        if (!settings.httpsOnly) return
+        val host = runCatching { Uri.parse(url).host ?: "" }.getOrDefault("").removePrefix("www.")
+        val allow = url.startsWith("http://") && httpAllowed.contains("${tab.id}|$host") && (tab === current || current == null)
+        Engine.runtime.settings.setAllowInsecureConnections(
+            if (allow) org.mozilla.geckoview.GeckoRuntimeSettings.ALLOW_ALL else org.mozilla.geckoview.GeckoRuntimeSettings.HTTPS_ONLY,
+        )
     }
 
     fun setDesktop(tab: BrowserTab, on: Boolean) {
@@ -285,10 +382,13 @@ object Tabs {
     /** Clears a site's cookies and storage when its last tab closes, unless the user chose to keep it. */
     private fun forgetSite(tab: BrowserTab) {
         if (!settings.forgetByDefault) return
-        val domain = baseDomain(tab.host)
-        if (domain.isEmpty() || isKept(domain)) return
-        if (tabs.any { it.kind == TabKind.NORMAL && baseDomain(it.host) == domain }) return
-        clearSite(domain)
+        // Every site the tab showed, not only the last one.
+        val domains = tab.sites + baseDomain(tab.host)
+        for (domain in domains) {
+            if (domain.isEmpty() || isKept(domain)) continue
+            if (tabs.any { it.kind == TabKind.NORMAL && (baseDomain(it.host) == domain || domain in it.sites) }) continue
+            clearSite(domain)
+        }
     }
 
     fun isKept(domainOrHost: String): Boolean {
@@ -296,12 +396,15 @@ object Tabs {
         return settings.keepSites.any { it == d || it == domainOrHost }
     }
 
-    fun clearSite(domain: String) {
-        Engine.runtime.storageController.clearDataFromBaseDomain(
+    /** Clears one site's cookies and storage. The result completes once the engine has finished. */
+    fun clearSite(domain: String): GeckoResult<Void> {
+        val r = Engine.runtime.storageController.clearDataFromBaseDomain(
             domain,
             StorageController.ClearFlags.COOKIES or StorageController.ClearFlags.DOM_STORAGES or StorageController.ClearFlags.AUTH_SESSIONS or StorageController.ClearFlags.SITE_DATA,
         )
-        settings.visitedSites = settings.visitedSites - domain
+        // Kept only until the site is cleared.
+        r.accept({ if (domain in settings.visitedSites) settings.visitedSites = settings.visitedSites - domain }, { })
+        return r
     }
 
     /** At start-up: forget every site visited last time that isn't kept or open. */
@@ -311,42 +414,86 @@ object Tabs {
         for (d in settings.visitedSites) if (d !in open && !isKept(d)) clearSite(d)
     }
 
-    fun baseDomain(host: String): String {
-        val h = host.lowercase().removePrefix("www.")
-        if (h.isEmpty() || h.all { it.isDigit() || it == '.' }) return h
-        val parts = h.split('.')
-        if (parts.size <= 2) return h
-        val two = parts.takeLast(2).joinToString(".")
-        val secondLevel = setOf("co.uk", "org.uk", "ac.uk", "gov.uk", "me.uk", "ltd.uk", "plc.uk", "net.uk", "sch.uk", "nhs.uk",
-            "com.au", "net.au", "org.au", "co.nz", "co.jp", "co.in", "com.br", "co.za", "com.mx", "com.cn", "com.tr", "github.io", "co.kr")
-        return if (two in secondLevel) parts.takeLast(3).joinToString(".") else two
-    }
+    /** The registrable domain, from the same public suffix list Shields uses ("bbc.co.uk", "one.pages.dev"). */
+    fun baseDomain(host: String): String = PublicSuffix.domain(host.lowercase().removePrefix("www."))
 
     // ---- Burn --------------------------------------------------------------------
-    /** Closes every tab and wipes history, cookies, site data, cache and the Privacy Report. */
-    fun burn(keepBookmarks: Boolean = true) {
-        for (t in tabs.toList()) close(t, remember = false)
-        lastClosed = null
-        Engine.runtime.storageController.clearData(StorageController.ClearFlags.ALL)
-        httpAllowed.clear()
-        Engine.bypassHosts.clear()
-        Engine.sendConfig()
-        Tor.stopNow()
-        Engine.scope.launch(Dispatchers.IO) {
-            app.db.clearHistory()
-            app.db.clearDownloads()
-            app.db.clearStats()
-            if (!keepBookmarks) app.db.wipeAll()
-            File(app.filesDir, "tabs.json").delete()
-            app.cacheDir.listFiles()?.forEach { it.deleteRecursively() }
-            withContext(Dispatchers.Main) { dataEpoch++ }
+    /** What a finished Burn did: the parts that failed, if any. */
+    data class BurnResult(val failed: List<String>)
+
+    private val burnMarker get() = File(app.filesDir, "burn.pending")
+
+    /**
+     * Closes every tab and wipes history, cookies, site data, cache, the downloads list and the
+     * Privacy Report, and waits until every part has really finished. Pending saves and late
+     * pop-up answers are stopped first, so nothing is written back afterwards. If the app is
+     * closed half way, the wipe is finished the next time it starts ([finishInterruptedBurn]).
+     */
+    suspend fun burn(keepBookmarks: Boolean = true): BurnResult {
+        wiping = true
+        val failed = ArrayList<String>()
+        try {
+            withContext(Dispatchers.IO) { runCatching { burnMarker.writeText(if (keepBookmarks) "keep" else "all") } }
+            saveJob?.cancel(); saveJob = null
+            for (t in provisional.toList()) discard(t)
+            for (t in tabs.toList()) close(t, remember = false)
+            lastClosed = null
+            httpAllowed.clear()
+            Engine.bypassHosts.clear()
+            clearSessionSites()
+            Reader.stop(); Reader.forgetAll()
+            uk.jj.torusbrowser.ai.Assistant.forgetAll()
+            uk.jj.torusbrowser.data.CrashNote.clear(app)
+            Engine.sendConfig()
+            // Shields drops what it keeps in memory (report counts not yet saved, articles).
+            Engine.ask("reset", 3000) ?: Engine.post(JSONObject().put("type", "reset"))
+            Tor.stopNow()
+            if (!awaitGecko(Engine.runtime.storageController.clearData(StorageController.ClearFlags.ALL))) failed += "site data"
+            withContext(Dispatchers.IO) { if (!wipeFiles(keepBookmarks)) failed += "browsing history" }
+            settings.visitedSites = emptySet()
+            if (failed.isEmpty()) withContext(Dispatchers.IO) { burnMarker.delete() }
+        } finally {
+            wiping = false
+            dataEpoch++
         }
+        return BurnResult(failed)
+    }
+
+    private suspend fun wipeFiles(keepBookmarks: Boolean): Boolean = runCatching {
+        app.db.clearHistory()
+        app.db.clearDownloads()
+        app.db.clearStats()
+        if (!keepBookmarks) app.db.wipeAll()
+        // Waits for a save that is already writing, so it can't put the tabs back afterwards.
+        saveLock.withLock {
+            File(app.filesDir, "tabs.json").delete()
+            File(app.filesDir, "tabs.tmp").delete()
+        }
+        app.cacheDir.listFiles()?.forEach { it.deleteRecursively() }
+        !File(app.filesDir, "tabs.json").exists()
+    }.getOrDefault(false)
+
+    /** At start-up, before tabs come back: a Burn the app didn't get to finish is finished now. */
+    suspend fun finishInterruptedBurn(): Boolean {
+        val mark = withContext(Dispatchers.IO) { burnMarker.takeIf { it.exists() }?.let { runCatching { it.readText() }.getOrDefault("keep") } } ?: return false
+        awaitGecko(Engine.runtime.storageController.clearData(StorageController.ClearFlags.ALL))
+        withContext(Dispatchers.IO) { wipeFiles(mark != "all"); burnMarker.delete() }
         settings.visitedSites = emptySet()
+        dataEpoch++
+        return true
+    }
+
+    suspend fun <T> awaitGecko(r: GeckoResult<T>, timeoutMs: Long = 20_000): Boolean {
+        val d = kotlinx.coroutines.CompletableDeferred<Boolean>()
+        r.accept({ d.complete(true) }, { d.complete(false) })
+        return kotlinx.coroutines.withTimeoutOrNull(timeoutMs) { d.await() } ?: false
     }
 
     // ---- Persistence ---------------------------------------------------------------
     private var saveJob: kotlinx.coroutines.Job? = null
+    private val saveLock = Mutex()
     fun saveSoon() {
+        if (wiping) return
         saveJob?.cancel()
         saveJob = Engine.scope.launch {
             kotlinx.coroutines.delay(1500)
@@ -355,6 +502,7 @@ object Tabs {
     }
 
     fun save() {
+        if (wiping) return
         if (!settings.restoreTabs) { File(app.filesDir, "tabs.json").delete(); return }
         val arr = JSONArray()
         for (t in tabs) {
@@ -366,11 +514,15 @@ object Tabs {
                 .put("used", t.lastUsed).put("state", if (reader) "" else t.savedState ?: "").put("current", t === current))
         }
         val body = arr.toString()
+        // One save at a time, so two saves never share the temporary file.
         Engine.scope.launch(Dispatchers.IO) {
-            val f = File(app.filesDir, "tabs.json")
-            val tmp = File(app.filesDir, "tabs.tmp")
-            tmp.writeText(body)
-            tmp.renameTo(f)
+            saveLock.withLock {
+                if (wiping) return@withLock
+                val f = File(app.filesDir, "tabs.json")
+                val tmp = File(app.filesDir, "tabs.tmp")
+                tmp.writeText(body)
+                if (!tmp.renameTo(f)) { f.delete(); tmp.renameTo(f) }
+            }
         }
     }
 
@@ -392,18 +544,19 @@ object Tabs {
     fun onShieldsEvent(o: JSONObject) {
         when (o.optString("type")) {
             "popupBlocked" -> {
-                // Shields stopped a new window going to a pop-up ad: close that window.
+                // Shields stopped a new window going to a pop-up ad. It names the exact window
+                // (and the tab that opened it), so nothing is guessed and no other tab is touched.
                 val url = o.optString("url")
-                val now = System.currentTimeMillis()
-                // The newest window a page opened in the last 30 s that hasn't shown a page yet.
-                val ad = tabs.filter { it.opener != null && now - it.createdAt < 30_000 && (it.url.isEmpty() || it.url == "about:blank" || it.url == url) }
-                    .maxByOrNull { it.createdAt }
-                Log.i(TAG, "pop-up ad blocked in Shields; closing window: ${ad != null}")
-                val opener = ad?.opener?.takeIf { it in tabs }
-                if (ad != null) close(ad, remember = false)
-                Prompts.toast("Pop-up ad blocked", "Allow once") {
-                    if (url.startsWith("http")) create(opener?.kind ?: ad?.kind ?: TabKind.NORMAL, url, opener = opener)
+                val childId = o.optInt("tabId", -1)
+                val openerId = o.optInt("openerTabId", -1)
+                val child = if (childId >= 0) (provisional + tabs).firstOrNull { it.extTabId == childId } else null
+                val opener = (if (openerId >= 0) tabs.firstOrNull { it.extTabId == openerId } else null) ?: child?.opener?.takeIf { it in tabs }
+                Log.i(TAG, "pop-up ad blocked in Shields (window known: ${child != null})")
+                if (child != null) {
+                    if (child.provisional) discard(child)
+                    else if (child.isHome || child.url == url) close(child, remember = false)
                 }
+                if (opener != null) recordPopup(opener, url, o.optString("kind").ifEmpty { "ads" })
             }
             "blocked" -> {
                 val id = o.optInt("tabId", -1)
@@ -421,17 +574,22 @@ object Tabs {
                 Engine.sendConfig()
             }
             "tally" -> {
+                // Shields sends only blocks from tabs it knows are normal (private, Tor and tabs it
+                // can't place are never counted), so nothing is guessed here.
+                if (wiping) return
                 val c = o.optJSONObject("counts") ?: return
                 val map = HashMap<Pair<String, String>, Int>()
                 for (key in c.keys()) {
                     val (kind, site) = key.split('|', limit = 2).let { it[0] to (it.getOrNull(1) ?: "") }
-                    val t = tabs.firstOrNull { baseDomain(it.host) == baseDomain(site) }
-                    if (t?.isPrivate == true) continue // private browsing leaves no trace, not even in the report
-                    map[kind to baseDomain(site)] = c.optInt(key)
+                    val k = kind to baseDomain(site)
+                    map[k] = (map[k] ?: 0) + c.optInt(key)
                 }
                 Engine.scope.launch(Dispatchers.IO) { app.db.addStats(map) }
             }
-            "bypass" -> Engine.bypassHosts += o.optString("host")
+            "bypass" -> {
+                val tid = o.optInt("tabId", -1)
+                if (tid >= 0) Engine.bypassHosts += "$tid|" + o.optString("host")
+            }
             "tab" -> { /* handled per session */ }
         }
     }
@@ -498,16 +656,23 @@ object Tabs {
             // The engine reports its empty start page first; don't show the new tab page for it while a page is on its way.
             if (u == "about:blank" && tab.pendingUrl != null) return
             if (u == "about:blank") tab.loading = false
+            val sameDoc = tab.url.substringBefore('#') == u.substringBefore('#') && tab.url.isNotEmpty()
             tab.pendingUrl = null
             tab.url = u
-            if (u.startsWith("http")) tab.readerSource = null
-            if (u.startsWith("http://")) tab.secure = false
+            if (u.startsWith("http")) { tab.readerSource = null; tab.committedPage = true }
+            // A new page's connection is unknown until the engine reports it: no lock before then.
+            if (!sameDoc) { tab.secure = if (u.startsWith("http://")) false else if (u.startsWith("https://")) null else true; tab.certIssuer = "" }
             tab.crashed = false
             tab.translateFrom = null
             tab.translated = false
+            val st = TorusApp.instance.settings
             if (!tab.isPrivate && u.startsWith("http")) {
                 val d = baseDomain(Uri.parse(u).host ?: "")
-                if (d.isNotEmpty() && d !in TorusApp.instance.settings.visitedSites) TorusApp.instance.settings.visitedSites += d
+                if (d.isNotEmpty()) {
+                    tab.sites += d
+                    // Kept only for Forget by default, and removed once the site is cleared.
+                    if (st.forgetByDefault && d !in st.visitedSites && !isKept(d)) st.visitedSites += d
+                }
             }
             saveSoon()
         }
@@ -524,13 +689,32 @@ object Tabs {
             }
             if (scheme in setOf("http", "https", "about", "data", "blob", "moz-extension", "resource", "javascript", "view-source", "file")) {
                 if ((scheme == "http" || scheme == "https") && !request.isRedirect) applySiteSettings(tab, uri)
-                // A new window that opened blank and is now going somewhere: check it as a pop-up.
+                // A page's new window: every load (and redirect) in its first moments is checked as a
+                // pop-up, and a window that hasn't been shown yet is only shown once one is allowed.
                 val opener = tab.opener
-                if ((scheme == "http" || scheme == "https") && opener != null && System.currentTimeMillis() < tab.popupWatchUntil) {
+                val web = scheme == "http" || scheme == "https"
+                if (web && opener != null && (tab.provisional || System.currentTimeMillis() < tab.popupWatchUntil)) {
                     val r = GeckoResult<AllowOrDeny>()
+                    val serial = opener.docSerial
                     Engine.scope.launch {
-                        if (popupBlocked(opener, uri, ad = tab)) { r.complete(AllowOrDeny.DENY); close(tab, remember = false) }
-                        else r.complete(AllowOrDeny.ALLOW)
+                        val v = popupVerdict(opener, uri, tab.isPrivate)
+                        val openerGone = opener !in tabs || opener.docSerial != serial || wiping
+                        when {
+                            v.block != null -> {
+                                r.complete(AllowOrDeny.DENY)
+                                // A window that never showed a page goes; one already showing a page stays put.
+                                if (tab.provisional) discard(tab) else if (!tab.committedPage) close(tab, remember = false)
+                                if (!openerGone) recordPopup(opener, uri, v.block)
+                            }
+                            !tab.provisional -> r.complete(AllowOrDeny.ALLOW)
+                            openerGone -> { r.complete(AllowOrDeny.DENY); discard(tab) }
+                            v.unknown -> {
+                                // No answer in time: nothing opens, and it waits in the pop-up list.
+                                r.complete(AllowOrDeny.DENY); discard(tab)
+                                recordPopup(opener, uri, "unchecked")
+                            }
+                            else -> { r.complete(AllowOrDeny.ALLOW); promote(tab) }
+                        }
                     }
                     return r
                 }
@@ -542,28 +726,45 @@ object Tabs {
         }
 
         override fun onNewSession(session: GeckoSession, uri: String): GeckoResult<GeckoSession>? {
-            // Tor tabs must register before loading, so they open their own way.
-            if (tab.isTor) {
-                Engine.scope.launch { create(TabKind.TOR, uri, opener = tab) }
-                return null
-            }
-            // Pop-up ads: Shields checks the new window's address first. Answered quickly; on no
-            // answer the window opens.
+            // A page wants a new window. Nothing is shown until its address is known and allowed:
+            // the same check runs for every kind of tab, a late answer never opens anything after
+            // the page has gone, and a blocked window is listed quietly (no message, no new tab).
             val result = GeckoResult<GeckoSession>()
+            val serial = tab.docSerial
             Engine.scope.launch {
-                if (popupBlocked(tab, uri)) { result.complete(null); return@launch }
+                val v = popupVerdict(tab, uri, tab.isPrivate)
+                if (tab !in tabs || tab.docSerial != serial || wiping) { result.complete(null); return@launch }
+                if (v.block != null) { recordPopup(tab, uri, v.block); result.complete(null); return@launch }
+                if (tab.isTor) {
+                    // Tor tabs register with Shields before loading anything, so they open their own way.
+                    result.complete(null)
+                    if (uri.startsWith("http") && !v.unknown) create(TabKind.TOR, uri, opener = tab, select = tab === current)
+                    else recordPopup(tab, uri.takeIf { it.startsWith("http") }, if (v.unknown) "unchecked" else "blank")
+                    return@launch
+                }
+                if (v.unknown && uri.startsWith("http")) {
+                    // Shields didn't answer in time: wait quietly in the list instead of opening.
+                    recordPopup(tab, uri, "unchecked"); result.complete(null); return@launch
+                }
+                if (provisional.count { it.opener === tab } >= MAX_PENDING_WINDOWS) { result.complete(null); return@launch }
                 // The engine needs an unopened session here and opens it itself, linked to the page
-                // that asked for it. Handing back an open one makes the engine close the whole app
-                // (this is what happened when an advert opened a new window).
-                val t = create(tab.kind, null, select = false, opener = tab, openNow = false)
+                // that asked for it. Handing back an open one makes the engine close the whole app.
+                val t = create(tab.kind, null, select = false, opener = tab, openNow = false, visible = false)
                 if (uri.startsWith("http")) { t.url = uri; t.pendingUrl = uri; t.loading = true }
                 // Many pop-up ads open blank and then go to the advert, so keep checking for a while.
                 t.popupWatchUntil = System.currentTimeMillis() + POPUP_WATCH_MS
                 result.complete(t.session)
                 var waited = 0
                 while (!t.session.isOpen && waited < 3000) { kotlinx.coroutines.delay(25); waited += 25 }
-                if (t !in tabs) return@launch
-                if (t.session.isOpen) select(t) else close(t, remember = false)
+                if (!t.provisional) return@launch
+                if (!t.session.isOpen) { discard(t); return@launch }
+                // A window that opened straight at an allowed address is shown now (its first load is
+                // checked again in onLoadRequest, which also shows it). A blank one waits.
+                if (uri.startsWith("http") && tab in tabs && tab.docSerial == serial) promote(t)
+                kotlinx.coroutines.delay(POPUP_WATCH_MS)
+                if (!t.provisional) return@launch
+                // Still blank after the watch: offer it in the pop-up list (Allow once shows it).
+                if (tab in tabs && tab.docSerial == serial && !wiping) recordPopup(tab, null, "blank", child = t) else discard(t)
             }
             return result
         }
@@ -576,22 +777,62 @@ object Tabs {
     }
 
     private const val POPUP_WATCH_MS = 8000L
+    private const val MAX_PENDING_WINDOWS = 4
+    private const val MAX_LISTED_POPUPS = 20
 
-    /**
-     * Asks Shields whether a window [opener] is opening at [uri] is a pop-up ad. If it is, shows
-     * "Pop-up ad blocked" with "Allow once" and returns true. [ad] is the window already open, if any.
-     */
-    private suspend fun popupBlocked(opener: BrowserTab, uri: String, ad: BrowserTab? = null): Boolean {
-        if (!uri.startsWith("http")) return false
+    /** Shields' answer about a new window: [block] is the list kind that stops it; [unknown] means no answer in time. */
+    class PopupVerdict(val block: String?, val unknown: Boolean)
+
+    /** Asks Shields whether a window [opener] is opening at [uri] is a pop-up ad. Never shows anything. */
+    private suspend fun popupVerdict(opener: BrowserTab, uri: String, private: Boolean): PopupVerdict {
+        if (!uri.startsWith("http")) return PopupVerdict(null, false)
+        if (Engine.ready && settings.shieldsLevel == "off") return PopupVerdict(null, false)
+        // A quick first answer; if Shields is slow (cold start), wait a little longer rather than open.
         val answer = Engine.ask("popupCheck", timeoutMs = 1500) {
-            put("url", uri); put("opener", opener.url); put("tabId", opener.extTabId)
-        } ?: return false
-        if (answer.optString("block").isEmpty()) return false
-        Log.i("TorusTabs", "pop-up ad blocked")
-        Prompts.toast("Pop-up ad blocked", "Allow once") {
-            if (opener in tabs) create(opener.kind, uri, opener = opener) else create(ad?.kind ?: opener.kind, uri)
+            put("url", uri); put("opener", opener.url); put("tabId", opener.extTabId); put("private", private)
+        } ?: Engine.ask("popupCheck", timeoutMs = 4000) {
+            put("url", uri); put("opener", opener.url); put("tabId", -1); put("private", private)
+        } ?: return PopupVerdict(null, true)
+        val k = answer.optString("block")
+        return PopupVerdict(k.ifEmpty { null }, false)
+    }
+
+    /** Lists a stopped window for its page (no message, no sound, no new tab). Duplicates count once. */
+    fun recordPopup(opener: BrowserTab, url: String?, reason: String, child: BrowserTab? = null) {
+        if (wiping || opener !in tabs) { child?.let { discard(it) }; return }
+        val list = opener.blockedPopups
+        if (url != null && list.any { it.url == url }) { child?.let { discard(it) }; return }
+        if (url == null && child != null && list.any { it.child === child }) return
+        while (list.size >= MAX_LISTED_POPUPS) { list.removeAt(0).child?.let { discard(it) } }
+        val host = url?.let { runCatching { Uri.parse(it).host ?: "" }.getOrDefault("") }.orEmpty().removePrefix("www.")
+        list += BlockedPopup(popupIds.getAndIncrement(), url, host, reason, opener, child)
+    }
+
+    /** Opens one stopped window, by the user's choice, in the same kind of tab as the page that asked. */
+    fun allowPopup(p: BlockedPopup) {
+        val opener = p.opener
+        opener.blockedPopups.remove(p)
+        val child = p.child
+        if (child != null) {
+            if (child.provisional && child.session.isOpen && opener in tabs) { child.popupWatchUntil = 0; promote(child, forceSelect = true) }
+            else { child.let { discard(it) }; Prompts.toast("That window isn't available any more") }
+            return
         }
-        return true
+        val url = p.url
+        if (url == null || !url.startsWith("http") || opener !in tabs) { Prompts.toast("That window isn't available any more"); return }
+        create(opener.kind, url, opener = opener)
+    }
+
+    fun dismissPopup(p: BlockedPopup) {
+        p.opener.blockedPopups.remove(p)
+        p.child?.let { discard(it) }
+    }
+
+    /** A new page in [tab]: its pop-up list, and any windows it opened that were never shown, go. */
+    private fun dropPopups(tab: BrowserTab) {
+        for (p in tab.blockedPopups.toList()) p.child?.let { discard(it) }
+        tab.blockedPopups.clear()
+        for (t in provisional.filter { it.opener === tab }) discard(t)
     }
 
     private fun handleTorusLink(tab: BrowserTab, uri: String) {
@@ -599,7 +840,8 @@ object Tabs {
         when (u.host) {
             "http-ok" -> {
                 val target = u.getQueryParameter("u") ?: return
-                httpAllowed += (Uri.parse(target).host ?: "").removePrefix("www.")
+                // "Open anyway" for an HTTP page holds for this site in this tab only.
+                httpAllowed += "${tab.id}|" + (Uri.parse(target).host ?: "").removePrefix("www.")
                 Engine.scope.launch { load(tab, target) }
             }
         }
@@ -626,7 +868,12 @@ object Tabs {
     }
 
     private class Progress(val tab: BrowserTab) : ProgressDelegate {
-        override fun onPageStart(session: GeckoSession, url: String) { tab.loading = true; tab.progress = 5 }
+        override fun onPageStart(session: GeckoSession, url: String) {
+            tab.loading = true; tab.progress = 5
+            // A new document: late pop-up answers for the old page are ignored, and its list goes.
+            tab.docSerial++
+            dropPopups(tab)
+        }
         override fun onPageStop(session: GeckoSession, success: Boolean) {
             tab.loading = false
             tab.progress = 100
@@ -639,10 +886,10 @@ object Tabs {
         override fun onProgressChange(session: GeckoSession, progress: Int) { tab.progress = progress }
         override fun onSecurityChange(session: GeckoSession, info: ProgressDelegate.SecurityInformation) {
             tab.secure = info.isSecure || tab.url.startsWith("moz-extension") || tab.url.startsWith("about:") || tab.url.startsWith("data:")
-            tab.certIssuer = runCatching { info.certificate?.issuerX500Principal?.name?.let { Regex("O=([^,]+)").find(it)?.groupValues?.get(1) } }.getOrNull() ?: ""
+            tab.certIssuer = if (info.isSecure) runCatching { info.certificate?.issuerX500Principal?.name?.let { Regex("O=([^,]+)").find(it)?.groupValues?.get(1) } }.getOrNull() ?: "" else ""
         }
         override fun onSessionStateChange(session: GeckoSession, sessionState: GeckoSession.SessionState) {
-            if (tab.kind == TabKind.NORMAL) { tab.savedState = sessionState.toString(); saveSoon() }
+            if (tab.kind == TabKind.NORMAL && !tab.provisional) { tab.savedState = sessionState.toString(); saveSoon() }
         }
     }
 
@@ -690,7 +937,7 @@ object Tabs {
                 PermissionDelegate.PERMISSION_AUTOPLAY_INAUDIBLE -> return GeckoResult.fromValue(PermissionDelegate.ContentPermission.VALUE_ALLOW)
                 PermissionDelegate.PERMISSION_AUTOPLAY_AUDIBLE ->
                     return GeckoResult.fromValue(
-                        if (!s.autoplayBlock || baseDomain(host) in s.autoplayAllowed) PermissionDelegate.ContentPermission.VALUE_ALLOW
+                        if (!s.autoplayBlock || autoplayAllowed(baseDomain(host))) PermissionDelegate.ContentPermission.VALUE_ALLOW
                         else PermissionDelegate.ContentPermission.VALUE_DENY,
                     )
                 PermissionDelegate.PERMISSION_TRACKING, PermissionDelegate.PERMISSION_MEDIA_KEY_SYSTEM_ACCESS ->
@@ -711,7 +958,7 @@ object Tabs {
             }
             val r = GeckoResult<Int>()
             Prompts.show(Ask.Permission(tab, host, what, "perm") { allow, remember ->
-                r.completeOnce(if (allow) PermissionDelegate.ContentPermission.VALUE_ALLOW else PermissionDelegate.ContentPermission.VALUE_DENY)
+                r.completeOnce { if (allow) PermissionDelegate.ContentPermission.VALUE_ALLOW else PermissionDelegate.ContentPermission.VALUE_DENY }
                 if (remember && !tab.isPrivate) runCatching {
                     Engine.runtime.storageController.setPermission(perm, if (allow) PermissionDelegate.ContentPermission.VALUE_ALLOW else PermissionDelegate.ContentPermission.VALUE_DENY)
                 }

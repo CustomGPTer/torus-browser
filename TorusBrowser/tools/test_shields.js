@@ -38,4 +38,42 @@ t('clean utm', () => assert.strictEqual(C.clean('https://a.com/x?utm_source=t&id
 t('clean google bounce', () => assert.strictEqual(C.clean('https://www.google.com/url?q=https://b.com/y&sa=D'), 'https://b.com/y'));
 t('clean amp cache', () => assert.strictEqual(C.clean('https://www.google.com/amp/s/www.c.com/z.html'), 'https://www.c.com/z.html'));
 t('clean none', () => assert.strictEqual(C.clean('https://www.youtube.com/watch?v=abc&t=10'), null));
+// 1.0.8
+t('long address still blocked', () => {
+  const pad = '?' + Array.from({ length: 90 }, (_, i) => 'k' + i + '=v' + i).join('&');
+  assert(m('https://redir.example-ads.net/x' + pad + '&fp_sid=pop', 'popup', 'www.example-news.com'));
+});
+t('long ordinary address allowed', () => {
+  const pad = '?' + Array.from({ length: 90 }, (_, i) => 'q' + i + '=w' + i).join('&');
+  assert(!m('https://en.wikipedia.org/wiki/Torus' + pad, 'main_frame', 'en.wikipedia.org'));
+});
+t('important rule beats an exception', () => {
+  const c = F.compileList(['||tracker-host.example^', '@@||tracker-host.example^$script,domain=site.example', '/analytics-tag.js$important,script'].join('\n'), 'trackers');
+  const e2 = new F.Engine(F.merge([c]), e.psl);
+  const r = { url: 'https://tracker-host.example/analytics-tag.js', type: 'script', host: 'tracker-host.example', ctxHost: 'site.example', topHost: 'site.example' };
+  assert(e2.match(r));
+  r.url = 'https://tracker-host.example/other.js';
+  assert(!e2.match(r), 'ordinary exception still works');
+});
+t('entity keys for subdomains', () => {
+  assert.deepStrictEqual(e.psl.entityKeys('www.google.co.uk'), ['www.google.*', 'google.*']);
+  const sel = JSON.parse(fs.readFileSync(D + 'easylist.json', 'utf8')).css.h['www.google.*'] || [];
+  const css = e.cosmeticFor('www.google.com', true);
+  assert(sel.length > 0 && sel.every(s => css.includes(s)));
+});
+t('negated type never matches the page', () => {
+  const c = F.compileList('/cookie-consent/$~script', 'cookies');
+  const e3 = new F.Engine(F.merge([c]), e.psl);
+  const q = (url, type) => e3.match({ url, type, host: F.hostOf(url), ctxHost: 'news.example', topHost: 'news.example' });
+  assert(!q('https://news.example/2026/cookie-consent/explained', 'main_frame'));
+  assert(q('https://news.example/cookie-consent/banner.png', 'image'));
+});
+t('frame hiding only what the frame has', () => {
+  const css = e.genericForFrame('ads.example.net', ['ad_unit', 'nothing-here'], ['adsbygoogle', 'plain']);
+  assert(css.length > 0 && css.length < 20000);
+  assert.strictEqual(e.genericForFrame('ads.example.net', [], []), '');
+});
+t('skip amp alone does not strip codes', () => assert.strictEqual(C.clean('https://www.google.com/amp/s/www.c.com/z.html?utm_source=x', { bounce: false, strip: false, amp: true }), 'https://www.c.com/z.html?utm_source=x'));
+t('clean links alone leaves amp', () => assert.strictEqual(C.clean('https://www.google.com/amp/s/www.c.com/z.html', { bounce: true, strip: true, amp: false }), null));
+t('psl separates hosting tenants', () => { assert.strictEqual(e.psl.domain('one.pages.dev'), 'one.pages.dev'); assert.strictEqual(e.psl.domain('a.b.com.sg'), 'b.com.sg'); });
 console.log('shields tests passed:', n);

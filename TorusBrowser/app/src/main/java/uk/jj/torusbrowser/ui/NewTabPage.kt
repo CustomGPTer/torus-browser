@@ -131,7 +131,8 @@ fun NewTabPage(activity: MainActivity, tab: BrowserTab, modifier: Modifier) {
     val t = drift.value
     var top by remember { mutableStateOf<List<HistoryItem>>(emptyList()) }
     var totals by remember { mutableStateOf<Map<String, Long>>(emptyMap()) }
-    LaunchedEffect(tab.id, tab.isHome, Tabs.dataEpoch) {
+    // Read again whenever history changes or is switched off, so deleted pages never linger here.
+    LaunchedEffect(tab.id, tab.isHome, Tabs.dataEpoch, db.historyEpoch, s.history) {
         withContext(Dispatchers.IO) {
             top = if (s.history) db.topSites(8) else emptyList()
             totals = db.totals()
@@ -331,13 +332,13 @@ private fun TorIntro() {
             Spacer(Modifier.height(14.dp))
             Row(
                 Modifier.clip(RoundedCornerShape(50)).background(Color.White.copy(alpha = 0.14f)).clickable {
-                    Tor.newIdentity(); uk.jj.torusbrowser.engine.Prompts.toast("New Tor route for every site")
+                    Tor.requestNewCircuits()
                 }.padding(horizontal = 18.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Icon(TorOnion, null, tint = Color.White, modifier = Modifier.size(18.dp))
                 Spacer(Modifier.width(8.dp))
-                Text("New Tor identity", color = Color.White, style = MaterialTheme.typography.labelLarge)
+                Text("Request new circuits", color = Color.White, style = MaterialTheme.typography.labelLarge)
             }
         } else if (st == Tor.State.ERROR) {
             Text("Check your connection and open a new Tor tab.", color = Amber, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(top = 8.dp))

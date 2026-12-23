@@ -39,6 +39,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
+import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Search
@@ -77,6 +78,7 @@ import uk.jj.torusbrowser.TorusApp
 import uk.jj.torusbrowser.data.SearchEngines
 import uk.jj.torusbrowser.engine.BrowserTab
 import uk.jj.torusbrowser.engine.TabKind
+import uk.jj.torusbrowser.engine.Engine
 import uk.jj.torusbrowser.engine.Tabs
 import uk.jj.torusbrowser.engine.Tor
 import uk.jj.torusbrowser.ui.theme.AccentH
@@ -123,6 +125,7 @@ fun AddressBar(activity: MainActivity, tab: BrowserTab?, bottom: Boolean) {
             verticalAlignment = Alignment.CenterVertically,
         ) {
             ShieldButton(tab) { UiState.shield = true }
+            PopupCount(tab)
             Spacer(Modifier.width(6.dp))
             // The pill
             Box(
@@ -195,21 +198,25 @@ private fun Progress(tab: BrowserTab?) {
 private fun LeadIcon(tab: BrowserTab?) {
     when {
         tab == null || tab.isHome -> Icon(Icons.Rounded.Search, null, tint = T.tone.muted, modifier = Modifier.size(19.dp))
+        // An insecure connection is always shown, whatever kind of tab (the tab kind shows in the bar's outline).
+        tab.secure == false -> Icon(Icons.Rounded.WarningAmber, "Not secure", tint = Coral, modifier = Modifier.size(18.dp))
         tab.isTor -> Box(Modifier.size(20.dp).clip(CircleShape).background(TorBrush), contentAlignment = Alignment.Center) {
             Text("T", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold)
         }
         tab.kind == TabKind.PRIVATE -> Icon(Icons.Rounded.VisibilityOff, "Private tab", tint = Color(0xFFC4B5FD), modifier = Modifier.size(18.dp))
-        !tab.secure -> Icon(Icons.Rounded.WarningAmber, "Not secure", tint = Coral, modifier = Modifier.size(18.dp))
-        else -> Icon(Icons.Rounded.Lock, "Secure", tint = T.tone.muted, modifier = Modifier.size(16.dp))
+        tab.secure == true -> Icon(Icons.Rounded.Lock, "Secure", tint = T.tone.muted, modifier = Modifier.size(16.dp))
+        // Still finding out (no padlock until the page has said it is secure).
+        else -> Icon(Icons.Rounded.Language, "Checking connection", tint = T.tone.faint, modifier = Modifier.size(16.dp))
     }
 }
 
 @Composable
 private fun ShieldButton(tab: BrowserTab?, onClick: () -> Unit) {
     val s = TorusApp.instance.settings
-    val off = s.shieldsLevel == "off" || (tab != null && Tabs.baseDomain(tab.host) in s.siteOff)
+    val off = s.shieldsLevel == "off" || (tab != null && Tabs.siteOff(Tabs.baseDomain(tab.host)))
     val n = tab?.blocked ?: 0
     Box(Modifier.size(46.dp).clip(CircleShape).clickable(onClick = onClick), contentAlignment = Alignment.Center) {
+        if (Engine.degraded && !off) Box(Modifier.align(Alignment.BottomStart).size(9.dp).clip(CircleShape).background(uk.jj.torusbrowser.ui.theme.Amber))
         Box(
             Modifier.size(34.dp).clip(RoundedCornerShape(11.dp))
                 .background(if (off) Brush.linearGradient(listOf(T.tone.surface3, T.tone.surface3)) else AccentH),

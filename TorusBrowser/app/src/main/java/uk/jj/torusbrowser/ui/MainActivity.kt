@@ -101,27 +101,31 @@ class MainActivity : FragmentActivity(), Tabs.Ui {
                 enableEdgeToEdge(status, nav)
             }
             LaunchedEffect(Unit) {
-                snapshotFlow { Tabs.current?.isPrivate == true && !settings.screenshotsInPrivate || UiState.locked }.collect { secure ->
+                // Follows what is on screen, not only the current tab: the private or Tor tab grid and
+                // the saved passwords are protected too, even when the current tab is a normal one.
+                snapshotFlow { secureScreen() }.collect { secure ->
                     if (secure) window.addFlags(WindowManager.LayoutParams.FLAG_SECURE) else window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                    if (android.os.Build.VERSION.SDK_INT >= 33) runCatching { setRecentsScreenshotEnabled(!secure) }
                 }
             }
         }
         lifecycleScope.launch {
             if (Tabs.tabs.isEmpty()) {
-                val restored = Tabs.restore()
+                // A Burn that was interrupted is finished before any tab comes back.
+                val burned = Tabs.finishInterruptedBurn()
+                val restored = !burned && Tabs.restore()
                 Tabs.forgetLeftovers()
                 if (!restored) Tabs.create(TabKind.NORMAL)
             }
             handleIntent(intent)
         }
         lifecycleScope.launch {
-            val note = uk.jj.torusbrowser.data.CrashNote.takeLast(this@MainActivity) ?: return@launch
+            // The note stays in Settings › About until it is copied or deleted; this only points to it.
+            if (uk.jj.torusbrowser.data.CrashNote.seen) return@launch
+            uk.jj.torusbrowser.data.CrashNote.peek(this@MainActivity) ?: return@launch
+            uk.jj.torusbrowser.data.CrashNote.seen = true
             kotlinx.coroutines.delay(4000) // after the opening screen
-            Prompts.toast("Torus Browser closed unexpectedly last time", "Copy details", long = true) {
-                val cm = getSystemService(android.content.ClipboardManager::class.java)
-                cm?.setPrimaryClip(android.content.ClipData.newPlainText("Torus Browser crash details", note))
-                Prompts.toast("Copied. Paste it to get it fixed.")
-            }
+            Prompts.toast("Torus Browser closed unexpectedly last time", "Details", long = true) { UiState.crashNote = true }
         }
         if (settings.lockApp) unlock()
     }
@@ -147,9 +151,7 @@ class MainActivity : FragmentActivity(), Tabs.Ui {
             ACTION_PRIVATE -> { UiState.opening = false; UiState.home(); Tabs.create(TabKind.PRIVATE); UiState.command = true }
             ACTION_TOR -> { UiState.opening = false; UiState.home(); Tabs.create(TabKind.TOR) }
             ACTION_NEW -> { UiState.opening = false; UiState.home(); Tabs.create(TabKind.NORMAL); UiState.command = true }
-            ACTION_BURN -> { UiState.opening = false; Prompts.show(uk.jj.torusbrowser.engine.Ask.Confirm(null, "Burn everything?", "Closes every tab and deletes history, cookies, site data, cache, the downloads list and the Privacy Report. Bookmarks, passwords and Playlist stay.", "Burn", "Cancel") { b ->
-                if (b == 0) UiState.burning = true
-            }) }
+            ACTION_BURN -> { UiState.opening = false; UiState.askBurn() }
         }
         setIntent(Intent())
     }
@@ -161,24 +163,54 @@ class MainActivity : FragmentActivity(), Tabs.Ui {
         if (cur != null && cur.isHome && cur.kind == TabKind.NORMAL) Tabs.load(cur, input) else Tabs.create(TabKind.NORMAL, input)
     }
 
+    /**
+     * One rule for the system Back button, the edge gesture and the menu's Back: panels and
+     * sheets close first, then full screen, a page still loading, the page's history, then the
+     * tab that opened this one. With nowhere left to go, the tab view for the same kind of tab
+     * opens (the page is kept); Back from there, or with no other tab, a second Back, leaves.
+     */
+    private var lastExitTap = 0L
     fun goBack() {
+        if (UiState.screen == Screen.Tabs && UiState.exitArmed) { UiState.exitArmed = false; UiState.home(); finishSoft(); return }
+        UiState.exitArmed = false
         if (UiState.back()) return
         val t = Tabs.current ?: return finishSoft()
         if (t.fullscreen) { t.session.exitFullScreen(); return }
         if (t.canBack) { t.session.goBack(); return }
+        if (t.loading && t.pendingUrl != null && !t.committedPage) { t.session.stop(); t.loading = false; return }
         val opener = t.opener
-        if (opener != null && opener in Tabs.tabs) { Tabs.close(t); return }
-        finishSoft()
+        if (opener != null && opener in Tabs.tabs && opener.kind == t.kind) { Tabs.close(t); return }
+        val others = Tabs.tabs.count { it.kind == t.kind && it !== t }
+        if (others > 0) {
+            UiState.tabsKind = t.kind
+            UiState.go(Screen.Tabs)
+            UiState.exitArmed = true
+            return
+        }
+        val now = System.currentTimeMillis()
+        if (now - lastExitTap < 2500) { lastExitTap = 0; finishSoft(); return }
+        lastExitTap = now
+        Prompts.toast("Press Back again to leave Torus Browser")
     }
 
     private fun finishSoft() { moveTaskToBack(true) }
+
+    /** True when what's on screen must not be captured or shown in Recents. */
+    private fun secureScreen(): Boolean {
+        if (UiState.locked) return true
+        if (UiState.screen == Screen.Passwords) return true
+        if (settings.screenshotsInPrivate) return false
+        if (UiState.screen == Screen.Tabs && UiState.tabsKind != TabKind.NORMAL) return true
+        return Tabs.current?.isPrivate == true
+    }
 
     // ---- Lifecycle ---------------------------------------------------------------
     override fun onStart() {
         super.onStart()
         Tabs.current?.session?.setActive(true)
+        val privateOnScreen = Tabs.current?.isPrivate == true || (UiState.screen == Screen.Tabs && UiState.tabsKind != TabKind.NORMAL)
         if (wentBackground && settings.lockApp) { UiState.locked = true; unlock() }
-        else if (wentBackground && settings.lockPrivate && Tabs.current?.isPrivate == true) { UiState.locked = true; unlock() }
+        else if (wentBackground && settings.lockPrivate && privateOnScreen) { UiState.locked = true; unlock() }
         wentBackground = false
         maybeCheckUpdate()
     }
@@ -189,6 +221,9 @@ class MainActivity : FragmentActivity(), Tabs.Ui {
         wentBackground = true
         Tabs.save()
         for (t in Tabs.tabs) if (!t.mediaPlaying) t.session.setActive(false)
+        // Private previews and revealed passwords don't survive the app leaving the screen.
+        for (t in Tabs.tabs) if (t.isPrivate) t.thumb = null
+        UiState.hideSecrets++
     }
 
     override fun onDestroy() {
@@ -218,10 +253,21 @@ class MainActivity : FragmentActivity(), Tabs.Ui {
     }
 
     // ---- Lock --------------------------------------------------------------------
-    fun unlock() {
-        val bm = BiometricManager.from(this)
+    /** Why the lock can't ask, or null when it can (fingerprint, face or the screen lock PIN). */
+    fun lockProblem(): String? {
         val auth = BiometricManager.Authenticators.BIOMETRIC_WEAK or BiometricManager.Authenticators.DEVICE_CREDENTIAL
-        if (bm.canAuthenticate(auth) != BiometricManager.BIOMETRIC_SUCCESS) { UiState.locked = false; return }
+        return when (BiometricManager.from(this).canAuthenticate(auth)) {
+            BiometricManager.BIOMETRIC_SUCCESS -> null
+            BiometricManager.BIOMETRIC_ERROR_NONE_ENROLLED -> "Set a screen lock (PIN, pattern, fingerprint or face) in Android's settings first."
+            BiometricManager.BIOMETRIC_ERROR_HW_UNAVAILABLE -> "The fingerprint or face sensor isn't available right now. Try again."
+            else -> "This phone can't confirm it's you right now."
+        }
+    }
+
+    /** Stays locked until Android confirms it's you; it never opens because the check couldn't run. */
+    fun unlock() {
+        val auth = BiometricManager.Authenticators.BIOMETRIC_WEAK or BiometricManager.Authenticators.DEVICE_CREDENTIAL
+        lockProblem()?.let { Prompts.toast(it, long = true); return }
         val prompt = BiometricPrompt(this, ContextCompat.getMainExecutor(this), object : BiometricPrompt.AuthenticationCallback() {
             override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) { UiState.locked = false }
         })
@@ -267,10 +313,14 @@ class MainActivity : FragmentActivity(), Tabs.Ui {
         if (tab !== Tabs.current || geckoView.session !== tab.session || tab.isHome) return
         geckoView.capturePixels().accept({ bmp ->
             if (bmp == null) return@accept
+            // A late picture for a tab that's no longer showing (or a private tab after leaving) is dropped.
+            if (tab !== Tabs.current || tab !in Tabs.tabs) { bmp.recycle(); return@accept }
             val w = 360
             val h = (bmp.height * w / bmp.width.coerceAtLeast(1)).coerceAtMost(720)
-            tab.thumb = Bitmap.createScaledBitmap(bmp, w, h.coerceAtLeast(1), true).asImageBitmap()
-            bmp.recycle()
+            val scaled = Bitmap.createScaledBitmap(bmp, w, h.coerceAtLeast(1), true)
+            tab.thumb = scaled.asImageBitmap()
+            // Android hands back the same picture when no scaling was needed: never recycle that one.
+            if (scaled !== bmp) bmp.recycle()
         }, {})
     }
 
@@ -294,9 +344,20 @@ class MainActivity : FragmentActivity(), Tabs.Ui {
         }
     }
 
+    /** Opens our own pages (help, updates, add-ons) in a normal tab. */
     fun openInApp(url: String) {
         UiState.home()
         Tabs.create(TabKind.NORMAL, url)
+    }
+
+    /**
+     * Opens a bookmark or history item in the kind of tab you were using: from a private or Tor
+     * tab it stays private (and goes through Tor), never silently switching to a normal tab.
+     */
+    fun openFromLibrary(url: String) {
+        val kind = Tabs.current?.kind ?: TabKind.NORMAL
+        UiState.home()
+        Tabs.create(kind, url)
     }
 
     fun share(text: String) {

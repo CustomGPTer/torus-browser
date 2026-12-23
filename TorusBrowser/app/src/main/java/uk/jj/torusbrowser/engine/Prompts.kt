@@ -33,7 +33,7 @@ sealed class Ask {
     ) : Ask()
     class SaveLogin(override val tab: BrowserTab?, val host: String, val user: String, val update: Boolean, val done: (Boolean) -> Unit) : Ask()
     class PickLogin(override val tab: BrowserTab?, val host: String, val users: List<String>, val done: (Int?) -> Unit) : Ask()
-    class AddOn(override val tab: BrowserTab?, val name: String, val permissions: List<String>, val done: (Boolean) -> Unit) : Ask()
+    class AddOn(override val tab: BrowserTab?, val name: String, val permissions: List<String>, val title: String? = null, val done: (Boolean) -> Unit) : Ask()
     class Download(override val tab: BrowserTab?, val name: String, val size: Long, val mime: String, val done: (Boolean) -> Unit) : Ask()
     class Menu(override val tab: BrowserTab?, val element: ContextElement) : Ask()
 }

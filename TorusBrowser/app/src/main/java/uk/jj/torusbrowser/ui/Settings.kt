@@ -182,17 +182,17 @@ fun ShieldsSettings() {
     Page("Shields+") {
         SectionTitle("Blocking strength")
         Group {
-            ChoiceRow("Standard", "Blocks ads, trackers, malware and cookie notices. Sites rarely break. Recommended.", s.shieldsLevel == "standard", { s.shieldsLevel = "standard" })
+            ChoiceRow("Standard", "EasyList, EasyPrivacy, the Cookie List and malware lists: ads, trackers, pop-up ads, dangerous sites and cookie notices. Sites rarely break. Recommended.", s.shieldsLevel == "standard", { s.shieldsLevel = "standard" })
             Divider()
-            ChoiceRow("Aggressive", "Also blocks pop-ups, social widgets, newsletter boxes and other annoyances. Some sites may need Shields turned off.", s.shieldsLevel == "aggressive", { s.shieldsLevel = "aggressive" })
+            ChoiceRow("Aggressive", "Adds Fanboy's Annoyance List: social widgets, newsletter boxes, in-page overlays and other annoyances. Pop-up ad blocking is the same as Standard. Some sites may need Shields turned off.", s.shieldsLevel == "aggressive", { s.shieldsLevel = "aggressive" })
             Divider()
             ChoiceRow("Off", "No blocking on any site. Not recommended.", s.shieldsLevel == "off", { s.shieldsLevel = "off" })
         }
         SectionTitle("What Shields+ does")
         Group {
-            SettingSwitch(Icons.Rounded.Cookie, "Reject cookie banners", "Clicks \"Reject all\" for you and hides the rest", s.cookieReject, tint = Amber) { s.cookieReject = it }
+            SettingSwitch(Icons.Rounded.Cookie, "Reject cookie banners", "Clicks \"Reject all\" on cookie notices for you. Notices the Cookie List knows are hidden either way (turn off \"Hide ad spaces\" to see them).", s.cookieReject, tint = Amber) { s.cookieReject = it }
             Divider()
-            SettingSwitch(Icons.Rounded.Link, "Clean links", "Removes tracking codes like utm_ and fbclid, and skips redirect trackers", s.cleanLinks, tint = Mint) { s.cleanLinks = it }
+            SettingSwitch(Icons.Rounded.Link, "Clean links", "Removes tracking codes like utm_ and fbclid, and skips redirect trackers (not AMP pages: that's the next switch)", s.cleanLinks, tint = Mint) { s.cleanLinks = it }
             Divider()
             SettingSwitch(Icons.Rounded.Web, "Skip AMP pages", "Opens the publisher's own page instead of Google's copy", s.skipAmp, tint = Cyan) { s.skipAmp = it }
             Divider()
@@ -204,7 +204,9 @@ fun ShieldsSettings() {
         }
         SectionTitle("Block lists")
         Group {
-            SettingLink(Icons.AutoMirrored.Rounded.ViewList, "Lists and updates", "${formatCount(Engine.rules.toLong())} rules active", tint = Cyan) { UiState.go(Screen.SettingsLists) }
+            SettingLink(Icons.AutoMirrored.Rounded.ViewList, "Lists and updates",
+                if (Engine.degraded) "Partial protection: " + (Engine.missingLists.ifEmpty { listOf("lists") }.joinToString(", ")) + " didn't load"
+                else "${formatCount(Engine.rules.toLong())} rules active", tint = if (Engine.degraded) Coral else Cyan) { UiState.go(Screen.SettingsLists) }
         }
         Note("Shields+ runs on the phone. Lists download straight from their makers once a day, and nothing about the pages you visit is sent anywhere.")
     }
@@ -231,8 +233,11 @@ fun ListsScreen() {
                     Column(Modifier.weight(1f)) {
                         Text(l.optString("name"), color = if (active) T.tone.ink else T.tone.faint, style = MaterialTheme.typography.bodyLarge)
                         val upd = l.optString("updated").take(10)
-                        Text("${formatCount(l.optLong("rules"))} rules" + (if (upd.isNotBlank() && upd != "null") " · $upd" else "") + if (!active) " · Aggressive only" else "",
-                            color = T.tone.muted, style = MaterialTheme.typography.bodySmall)
+                        val have = l.optBoolean("have", true)
+                        Text(
+                            (if (!have) (if (l.optBoolean("bundled")) "Couldn't be read" else "Not downloaded yet") else "${formatCount(l.optLong("rules"))} rules") +
+                                (if (have && upd.isNotBlank() && upd != "null") " · updated $upd" else if (have) " · built in" else "") + if (!active) " · Aggressive only" else "",
+                            color = if (!have && active) Coral else T.tone.muted, style = MaterialTheme.typography.bodySmall)
                     }
                 }
             }
@@ -241,15 +246,32 @@ fun ListsScreen() {
         Group {
             SettingSwitch(Icons.Rounded.SystemUpdate, "Update lists daily", "Downloads straight from each list's makers", s.listUpdates) { s.listUpdates = it }
             Divider()
-            SettingLink(Icons.Rounded.Update, if (busy) "Updating…" else "Update now", info?.optLong("checked")?.takeIf { it > 0 }?.let { "Last checked " + java.text.SimpleDateFormat("d MMM, HH:mm", java.util.Locale.UK).format(java.util.Date(it)) }) {
+            val fmt = java.text.SimpleDateFormat("d MMM, HH:mm", java.util.Locale.UK)
+            val checked = info?.optLong("checked")?.takeIf { it > 0 }
+            val succeeded = info?.optLong("succeeded")?.takeIf { it > 0 }
+            SettingLink(Icons.Rounded.Update, if (busy) "Updating…" else "Update now",
+                listOfNotNull(succeeded?.let { "Last updated " + fmt.format(java.util.Date(it)) }, checked?.takeIf { it != succeeded }?.let { "last tried " + fmt.format(java.util.Date(it)) })
+                    .joinToString(" · ").ifBlank { null }) {
                 if (busy) return@SettingLink
                 busy = true
                 scope.launch {
-                    Engine.post(JSONObject().put("type", "updateLists"))
-                    kotlinx.coroutines.delay(12000)
+                    // Waits for Shields' own answer and says what really happened.
+                    val r = Engine.ask("updateLists", timeoutMs = 180_000)?.optJSONObject("result")
                     info = Engine.ask("listInfo")?.optJSONObject("info")
                     busy = false
-                    Prompts.toast("Lists updated")
+                    val up = r?.optInt("updated") ?: 0
+                    val failed = r?.optInt("failed") ?: 0
+                    Prompts.toast(
+                        when {
+                            r == null -> "No answer from Shields+. Nothing was changed."
+                            r.optBoolean("vpn") -> "Not updated: waiting for a VPN"
+                            failed < 0 -> "The update couldn't run. Nothing was changed."
+                            up > 0 && failed == 0 -> "All $up lists updated"
+                            up > 0 -> "$up lists updated, $failed couldn't be (kept the copies you had)"
+                            failed > 0 -> "No lists updated: couldn't download them. Kept the copies you had."
+                            else -> "Nothing to update"
+                        }, long = failed != 0,
+                    )
                 }
             }
         }
@@ -264,7 +286,11 @@ fun PrivacySettings() {
     Page("Privacy and data") {
         SectionTitle("Cookies")
         Group {
-            SettingSwitch(Icons.Rounded.Cookie, "Forget by default", "A site's cookies are deleted when you close its last tab. Sites you choose to keep stay logged in.", s.forgetByDefault, tint = Amber) { s.forgetByDefault = it }
+            SettingSwitch(Icons.Rounded.Cookie, "Forget by default", "A site's cookies are deleted when you close its last tab. Sites you choose to keep stay logged in.", s.forgetByDefault, tint = Amber) {
+                s.forgetByDefault = it
+                // The list of sites to clean up is only kept while this is on.
+                if (!it) s.visitedSites = emptySet()
+            }
             Divider()
             SettingLink(Icons.Rounded.Key, "Sites you keep", "${s.keepSites.size} sites", tint = Mint) { UiState.go(Screen.SettingsSites) }
         }
@@ -320,10 +346,15 @@ fun PrivacySettings() {
         confirmButton = {
             androidx.compose.material3.TextButton({
                 confirmClear = false
-                Engine.runtime.storageController.clearData(org.mozilla.geckoview.StorageController.ClearFlags.ALL)
-                Engine.scope.launch(Dispatchers.IO) { TorusApp.instance.db.clearHistory() }
-                s.visitedSites = emptySet()
-                Prompts.toast("Browsing data cleared")
+                Prompts.toast("Clearing…")
+                // Says it's done only once the engine and the history have both finished.
+                Engine.scope.launch {
+                    val ok = Tabs.awaitGecko(Engine.runtime.storageController.clearData(org.mozilla.geckoview.StorageController.ClearFlags.ALL))
+                    val hist = withContext(Dispatchers.IO) { runCatching { TorusApp.instance.db.clearHistory() }.isSuccess }
+                    s.visitedSites = emptySet()
+                    Tabs.dataEpoch++
+                    Prompts.toast(if (ok && hist) "Browsing data cleared" else "Some browsing data couldn't be cleared. Try again.")
+                }
             }) { Text("Clear", color = Coral) }
         },
         dismissButton = { androidx.compose.material3.TextButton({ confirmClear = false }) { Text("Cancel") } },
@@ -346,12 +377,19 @@ fun SecuritySettings(activity: MainActivity) {
         SectionTitle("App lock")
         Group {
             SettingSwitch(Icons.Rounded.Lock, "Lock Torus Browser", "Ask for your fingerprint, face or PIN each time you open it", s.lockApp, tint = Amber) {
-                s.lockApp = it
+                // Only turned on when the phone can actually ask.
+                val problem = if (it) activity.lockProblem() else null
+                if (problem != null) Prompts.toast(problem, long = true) else s.lockApp = it
             }
             Divider()
-            SettingSwitch(Icons.Rounded.VisibilityOff, "Lock private tabs", "Ask before showing private tabs again", s.lockPrivate, tint = Violet, enabled = !s.lockApp) { s.lockPrivate = it }
+            SettingSwitch(Icons.Rounded.VisibilityOff, "Lock private tabs", "Ask before showing private tabs again", s.lockPrivate, tint = Violet, enabled = !s.lockApp) {
+                val problem = if (it) activity.lockProblem() else null
+                if (problem != null) Prompts.toast(problem, long = true) else s.lockPrivate = it
+            }
             Divider()
             SettingSwitch(Icons.Rounded.Screenshot, "Allow screenshots in private tabs", "Off: private tabs can't be captured and look blank in recent apps", s.screenshotsInPrivate, tint = Cyan) { s.screenshotsInPrivate = it }
+            Divider()
+            SettingSwitch(Icons.Rounded.Lock, "Ask before Burn", "Off makes Burn instant from the menu, the command bar and the shortcut", s.burnConfirm, tint = Coral) { s.burnConfirm = it }
         }
         SectionTitle("Passwords")
         Group {
@@ -376,10 +414,21 @@ fun SearchSettings() {
             }
             ChoiceRow("Custom", "Any search address with %s where the words go", s.searchEngine == "custom", { s.searchEngine = "custom" })
         }
-        if (s.searchEngine == "custom") OutlinedTextField(s.customSearch, { s.customSearch = it.trim() }, label = { Text("https://example.com/search?q=%s") }, singleLine = true, modifier = Modifier.fillMaxWidth().padding(16.dp))
+        if (s.searchEngine == "custom") {
+            OutlinedTextField(s.customSearch, { s.customSearch = it.trim() }, label = { Text("https://example.com/search?q=%s") }, singleLine = true,
+                isError = s.customSearch.isNotBlank() && !SearchEngines.validCustom(s.customSearch), modifier = Modifier.fillMaxWidth().padding(16.dp))
+            Note(
+                if (SearchEngines.validCustom(s.customSearch)) "Searches go to ${SearchEngines.customHost(s)}. Suggestions are never sent for a custom engine."
+                else "Enter an address that starts with https:// and has %s where the words go. Until then nothing is searched.",
+            )
+        }
         SectionTitle("Suggestions")
         Group {
-            SettingSwitch(Icons.Rounded.Search, "Search suggestions", "Shows suggestions as you type. Each letter you type is sent to your search engine, so it's off by default. Never used in private or Tor tabs.", s.searchSuggestions) { s.searchSuggestions = it }
+            val sugTo = SearchEngines.find(s.searchEngine)?.takeIf { it.suggest != null }
+            SettingSwitch(Icons.Rounded.Search, "Search suggestions",
+                if (sugTo == null) "Your search engine doesn't offer suggestions here, so nothing is sent."
+                else "Shows suggestions as you type. Each letter you type is sent to ${sugTo.name}, so it's off by default. Never used in private or Tor tabs.",
+                s.searchSuggestions, enabled = sugTo != null) { s.searchSuggestions = it }
         }
     }
 }
@@ -502,7 +551,11 @@ fun TorScreen() {
         Group {
             SettingLink(TorOnion, "Open a Tor tab", tint = TorGreen) { Tabs.create(uk.jj.torusbrowser.engine.TabKind.TOR); UiState.home() }
             Divider()
-            SettingLink(Icons.Rounded.Public, "New Tor identity", "New Tor route for every site", tint = Violet) { Tor.newIdentity(); Prompts.toast("New Tor identity") }
+            SettingLink(Icons.Rounded.Public, "Request new Tor circuits", "A new route for every site. Cookies and sign-ins stay until Tor tabs close.", tint = Violet) { Tor.requestNewCircuits() }
+            Divider()
+            SettingLink(Icons.Rounded.Delete, "Fresh Tor session", "Closes every Tor tab, with its cookies and sign-ins, so the next starts new", tint = Coral) {
+                Prompts.show(uk.jj.torusbrowser.engine.Ask.Confirm(null, "Start a fresh Tor session?", "Every Tor tab closes, and its cookies and sign-ins are gone.", "Close Tor tabs", "Cancel") { b -> if (b == 0) Tor.freshSession() })
+            }
         }
         SectionTitle("How Tor tabs protect you")
         Note("• Every request goes through Tor. If Tor isn't ready, the page waits rather than going round it.\n• Each site gets its own Tor route.\n• WebRTC, location, camera and microphone are off while any Tor tab is open.\n• Nothing is kept after the tab closes.\n• It's slower, and some sites block Tor.\n\nFor the strongest anonymity, use the official Tor Browser, which hides even more about your phone.")

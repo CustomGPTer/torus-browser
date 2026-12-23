@@ -89,7 +89,9 @@ fun ShieldPanel(activity: MainActivity, tab: BrowserTab) {
         val arr = r?.optJSONObject("stats")?.optJSONArray("hosts")
         hosts = if (arr == null) emptyList() else (0 until arr.length()).map { val a = arr.getJSONArray(it); a.getString(0) to a.getInt(1) }
     }
-    val off = s.shieldsLevel == "off" || site in s.siteOff
+    val off = s.shieldsLevel == "off" || Tabs.siteOff(site)
+    // In private and Tor tabs, switches last only for the session: nothing about the site is saved.
+    val temp = tab.isPrivate
     val web = !tab.isHome && tab.url.startsWith("http")
     ModalBottomSheet(onDismissRequest = { UiState.shield = false }, sheetState = sheet, containerColor = T.tone.surface, dragHandle = {
         Box(Modifier.padding(top = 10.dp, bottom = 6.dp).size(40.dp, 4.dp).clip(RoundedCornerShape(2.dp)).background(T.tone.outline))
@@ -102,6 +104,7 @@ fun ShieldPanel(activity: MainActivity, tab: BrowserTab) {
                     Text(if (web) host else "Shields+", color = T.tone.ink, style = MaterialTheme.typography.titleLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     Text(
                         when {
+                            Engine.degraded && !off -> "Partial protection: " + (if (Engine.missingLists.isEmpty()) "the block lists didn't load" else Engine.missingLists.joinToString(", ") + " didn't load")
                             !web -> "Ads, trackers and dangerous sites are blocked on every page."
                             off -> "Shields are off for this site"
                             tab.blocked == 0 -> "Nothing to block on this page so far"
@@ -110,11 +113,16 @@ fun ShieldPanel(activity: MainActivity, tab: BrowserTab) {
                         color = T.tone.muted, style = MaterialTheme.typography.bodyMedium,
                     )
                     if (web) Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 4.dp)) {
-                        Icon(if (tab.secure) Icons.Rounded.Lock else Icons.Rounded.LockOpen, null, tint = if (tab.secure) Mint else Coral, modifier = Modifier.size(14.dp))
+                        val sec = tab.secure
+                        Icon(if (sec == true) Icons.Rounded.Lock else Icons.Rounded.LockOpen, null, tint = when (sec) { true -> Mint; false -> Coral; else -> T.tone.faint }, modifier = Modifier.size(14.dp))
                         Spacer(Modifier.width(4.dp))
                         Text(
-                            if (tab.secure) "Secure connection" + (if (tab.certIssuer.isNotBlank()) " · ${tab.certIssuer}" else "") else "Not secure: others on your network can see this page",
-                            color = if (tab.secure) T.tone.muted else Coral, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                            when (sec) {
+                                true -> "Secure connection" + (if (tab.certIssuer.isNotBlank()) " · ${tab.certIssuer}" else "")
+                                false -> "Not secure: others on your network can see this page"
+                                null -> "Checking the connection…"
+                            },
+                            color = if (sec == false) Coral else T.tone.muted, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis,
                         )
                     }
                 }
@@ -129,11 +137,19 @@ fun ShieldPanel(activity: MainActivity, tab: BrowserTab) {
                     }
                 }
             }
+            if (tab.blockedPopups.isNotEmpty()) {
+                SectionTitle("Pop-ups stopped on this page")
+                Group { PopupRows(tab.blockedPopups.toList()) }
+            }
             if (web) {
-                SectionTitle("This site")
+                SectionTitle(if (temp) "This site, for this session" else "This site")
+                if (temp) Note("Changes here last until you close your ${if (tab.isTor) "Tor" else "private"} tabs and are never saved.")
                 Group {
                     SettingSwitch(Icons.Rounded.Shield, "Shields+ on this site", if (off && s.shieldsLevel != "off") "Turn on to block ads and trackers here" else "Turn off if the site doesn't work properly", !off, enabled = s.shieldsLevel != "off") { on ->
-                        s.siteOff = if (on) s.siteOff - site else s.siteOff + site
+                        if (temp) {
+                            Tabs.sessionSiteOff = if (on) Tabs.sessionSiteOff - site else Tabs.sessionSiteOff + site
+                            Engine.sendConfig()
+                        } else s.siteOff = if (on) s.siteOff - site else s.siteOff + site
                         tab.session.reload()
                     }
                     Divider()
@@ -141,24 +157,27 @@ fun ShieldPanel(activity: MainActivity, tab: BrowserTab) {
                         s.keepSites = if (on) s.keepSites + site else s.keepSites - site
                     }
                     Divider()
-                    SettingSwitch(Icons.Rounded.Javascript, "JavaScript", "Turning it off stops most tracking but breaks many sites", host !in s.jsOff, tint = Cyan) { on ->
-                        s.jsOff = if (on) s.jsOff - host else s.jsOff + host
+                    SettingSwitch(Icons.Rounded.Javascript, "JavaScript", "Turning it off stops most tracking but breaks many sites", !Tabs.jsOff(host), tint = Cyan) { on ->
+                        if (temp) Tabs.sessionJsOff = if (on) Tabs.sessionJsOff - host else Tabs.sessionJsOff + host
+                        else s.jsOff = if (on) s.jsOff - host else s.jsOff + host
                         Tabs.applySiteSettings(tab, tab.url); tab.session.reload()
                     }
                     Divider()
-                    SettingSwitch(Icons.Rounded.VolumeUp, "Autoplay with sound", null, !s.autoplayBlock || site in s.autoplayAllowed, tint = Mint, enabled = s.autoplayBlock) { on ->
-                        s.autoplayAllowed = if (on) s.autoplayAllowed + site else s.autoplayAllowed - site
+                    SettingSwitch(Icons.Rounded.VolumeUp, "Autoplay with sound", null, !s.autoplayBlock || Tabs.autoplayAllowed(site), tint = Mint, enabled = s.autoplayBlock) { on ->
+                        if (temp) Tabs.sessionAutoplay = if (on) Tabs.sessionAutoplay + site else Tabs.sessionAutoplay - site
+                        else s.autoplayAllowed = if (on) s.autoplayAllowed + site else s.autoplayAllowed - site
                     }
                     Divider()
-                    SettingSwitch(Icons.Rounded.DesktopWindows, "Always open the desktop site", null, host in s.desktopSites, tint = Violet) { on ->
-                        s.desktopSites = if (on) s.desktopSites + host else s.desktopSites - host
+                    SettingSwitch(Icons.Rounded.DesktopWindows, "Always open the desktop site", null, Tabs.desktopSite(host), tint = Violet) { on ->
+                        if (temp) Tabs.sessionDesktop = if (on) Tabs.sessionDesktop + host else Tabs.sessionDesktop - host
+                        else s.desktopSites = if (on) s.desktopSites + host else s.desktopSites - host
                         Tabs.setDesktop(tab, on)
                     }
                     Divider()
                     SettingLink(Icons.Rounded.DeleteOutline, "Clear this site's cookies and data", tint = Coral) {
-                        Tabs.clearSite(site)
-                        Prompts.toast("Cleared $site")
-                        tab.session.reload()
+                        // The page reloads only once the engine has finished clearing.
+                        Prompts.toast("Clearing $site…")
+                        Tabs.clearSite(site).accept({ Prompts.toast("Cleared $site"); tab.session.reload() }, { Prompts.toast("Couldn't clear $site") })
                     }
                 }
             }

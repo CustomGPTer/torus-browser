@@ -60,9 +60,11 @@ object Playlist {
             val found = (0 until arr.length()).map { arr.getJSONObject(it) }
             if (found.isEmpty()) { Prompts.toast("No saveable audio or video on this page (streams can't be saved)"); return@launch }
             val pick: (JSONObject) -> Unit = { o -> download(o, tab.isPrivate) }
+            // Playlist is kept on the phone (it stays after Burn): from a private tab, say so first.
+            val keep = if (tab.isPrivate) "\n\nPlaylist keeps this after the private tab closes, and Burn doesn't remove it. Only the file and a short title are kept." else ""
             if (found.size == 1) {
                 val o = found[0]
-                Prompts.show(Ask.Confirm(tab, "Save to Playlist?", (o.optString("title").ifBlank { tab.title }) + "\n\nOnly save media you have the right to keep.", "Save", "Cancel") { b -> if (b == 0) pick(o) })
+                Prompts.show(Ask.Confirm(tab, "Save to Playlist?", (o.optString("title").ifBlank { tab.title }) + "\n\nOnly save media you have the right to keep." + keep, "Save", "Cancel") { b -> if (b == 0) pick(o) })
             } else {
                 val names = found.mapIndexed { i, o -> "${i + 1}. " + (o.optString("kind").replaceFirstChar { it.uppercase() }) + " · " + Uri.parse(o.optString("src")).lastPathSegment.orEmpty().take(40) }
                 Prompts.show(Ask.PickLogin(tab, "Choose what to save", names) { i -> if (i != null) pick(found[i]) })
@@ -70,18 +72,34 @@ object Playlist {
         }
     }
 
+    /** An address without its query or fragment (where private details usually are). */
+    private fun bare(u: String): String = runCatching { Uri.parse(u).buildUpon().clearQuery().fragment(null).build().toString() }.getOrDefault("")
+    private fun origin(u: String): String = runCatching { Uri.parse(u).let { it.scheme + "://" + it.encodedAuthority } }.getOrDefault("")
+
     private fun download(o: JSONObject, private: Boolean) {
         val app = TorusApp.instance
         val src = o.optString("src")
+        val page = o.optString("page")
         val kind = o.optString("kind", "video")
-        val title = o.optString("title").ifBlank { Uri.parse(src).lastPathSegment ?: "Saved media" }
+        val title = (o.optString("title").ifBlank { Uri.parse(src).lastPathSegment ?: "Saved media" }).take(120)
+        // From a private tab only the bare media address and the site are kept, never the full page address.
+        val keptSrc = if (private) bare(src) else src
+        val keptPage = if (private) origin(page) else page
+        // The page address is sent to the media's own site only; another site gets just the page's
+        // site, and a private tab sends nothing.
+        val referrer = when {
+            private || page.isBlank() -> null
+            origin(page) == origin(src) -> page
+            else -> origin(page) + "/"
+        }
         Engine.scope.launch {
-            val id = withContext(Dispatchers.IO) { app.db.addPlaylist(src, title, o.optString("page"), kind) }
+            val id = withContext(Dispatchers.IO) { app.db.addPlaylist(keptSrc, title, keptPage, kind) }
             load()
             progress[id] = 0
             Prompts.toast("Saving to Playlist…")
             val flags = if (private) GeckoWebExecutor.FETCH_FLAGS_PRIVATE else GeckoWebExecutor.FETCH_FLAGS_NONE
-            GeckoWebExecutor(Engine.runtime).fetch(WebRequest.Builder(src).header("Referer", o.optString("page")).build(), flags).accept({ resp ->
+            val req = WebRequest.Builder(src).apply { if (referrer != null) header("Referer", referrer) }.build()
+            GeckoWebExecutor(Engine.runtime).fetch(req, flags).accept({ resp ->
                 val body = resp?.body ?: run { fail(id); return@accept }
                 val total = resp.headers["Content-Length"]?.toLongOrNull() ?: -1
                 val ext = Uri.parse(src).lastPathSegment?.substringAfterLast('.', "")?.take(5)?.ifBlank { null } ?: if (kind == "audio") "mp3" else "mp4"
