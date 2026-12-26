@@ -52,7 +52,8 @@ class MainActivity : FragmentActivity(), Tabs.Ui {
     private var permDone: ((Boolean) -> Unit)? = null
     private var fileResult: GeckoResult<GeckoSession.PromptDelegate.PromptResponse>? = null
     private var filePrompt: GeckoSession.PromptDelegate.FilePrompt? = null
-    private var wentBackground = false
+    /** True once the request that opened this screen has been carried out, so it isn't repeated later. */
+    private var intentDone = false
     var barScroll: ((BrowserTab, Int) -> Unit)? = null
 
     private val permLauncher = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { res ->
@@ -79,7 +80,9 @@ class MainActivity : FragmentActivity(), Tabs.Ui {
         }
         Tabs.ui = this
         if (savedInstanceState != null) UiState.opening = false
-        UiState.locked = settings.lockApp
+        UiState.locked = settings.lockApp || UiState.locked
+        // Opened from recent apps, or put back after Android closed the app: the old request comes again.
+        intentDone = savedInstanceState?.getBoolean(INTENT_DONE) == true || intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() = goBack()
         })
@@ -117,7 +120,7 @@ class MainActivity : FragmentActivity(), Tabs.Ui {
                 Tabs.forgetLeftovers()
                 if (!restored) Tabs.create(TabKind.NORMAL)
             }
-            handleIntent(intent)
+            if (!intentDone) handleIntent(intent)
         }
         lifecycleScope.launch {
             // The note stays in Settings › About until it is copied or deleted; this only points to it.
@@ -127,7 +130,7 @@ class MainActivity : FragmentActivity(), Tabs.Ui {
             kotlinx.coroutines.delay(4000) // after the opening screen
             Prompts.toast("Torus Browser closed unexpectedly last time", "Details", long = true) { UiState.crashNote = true }
         }
-        if (settings.lockApp) unlock()
+        if (UiState.locked) { wentBackground = false; unlock() }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -135,15 +138,20 @@ class MainActivity : FragmentActivity(), Tabs.Ui {
         handleIntent(intent)
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putBoolean(INTENT_DONE, intentDone)
+    }
+
     private fun handleIntent(i: Intent?) {
         i ?: return
+        intentDone = true
         when (i.action) {
             Intent.ACTION_VIEW -> i.dataString?.let { url ->
                 if (url.startsWith("http") || url.startsWith("https")) openUrl(url)
             }
             Intent.ACTION_SEND -> i.getStringExtra(Intent.EXTRA_TEXT)?.let { text ->
-                val link = Regex("https?://\\S+").find(text)?.value
-                openUrl(link ?: text)
+                openUrl(uk.jj.torusbrowser.engine.SharedLink.find(text) ?: text)
             }
             Intent.ACTION_WEB_SEARCH -> i.getStringExtra("query")?.let { openUrl(it) }
             Intent.ACTION_PROCESS_TEXT -> i.getCharSequenceExtra(Intent.EXTRA_PROCESS_TEXT)?.toString()?.let { openUrl(it) }
@@ -366,6 +374,9 @@ class MainActivity : FragmentActivity(), Tabs.Ui {
     }
 
     companion object {
+        /** The app was left. Kept with the app, not the screen: swiping it away can end the screen and keep the tabs. */
+        private var wentBackground = false
+        private const val INTENT_DONE = "intentDone"
         const val ACTION_PRIVATE = "uk.jj.torusbrowser.PRIVATE"
         const val ACTION_TOR = "uk.jj.torusbrowser.TOR"
         const val ACTION_NEW = "uk.jj.torusbrowser.NEW"

@@ -14,8 +14,6 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Environment
 import android.provider.MediaStore
-import android.webkit.MimeTypeMap
-import android.webkit.URLUtil
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.core.app.NotificationCompat
 import kotlinx.coroutines.Dispatchers
@@ -49,8 +47,7 @@ object Downloads {
 
     fun offer(tab: BrowserTab, response: WebResponse) {
         if (response.statusCode >= 400) { runCatching { response.body?.close() }; Prompts.toast("The site didn't send the file (error ${response.statusCode})"); return }
-        val name = fileName(response)
-        val mime = mime(response, name)
+        val named = named(response); val name = named.name; val mime = named.mime
         val size = header(response, "Content-Length")?.toLongOrNull() ?: -1L
         Prompts.show(Ask.Download(tab, name, size, mime) { yes ->
             if (yes) { askForNotificationsOnce(); save(response.uri, name, mime, size, response.body, tab.isPrivate, header(response, "Content-Encoding")) }
@@ -65,8 +62,7 @@ object Downloads {
         GeckoWebExecutor(Engine.runtime).fetch(WebRequest.Builder(url).build(), flags).accept({ resp ->
             if (resp == null) return@accept
             if (resp.statusCode >= 400) { runCatching { resp.body?.close() }; Prompts.toast("The site didn't send the file (error ${resp.statusCode})"); return@accept }
-            val name = fileName(resp)
-            val mime = mime(resp, name)
+            val named = named(resp); val name = named.name; val mime = named.mime
             val size = header(resp, "Content-Length")?.toLongOrNull() ?: -1L
             val go = { save(url, name, mime, size, resp.body, private, header(resp, "Content-Encoding")) }
             // A private tab's file goes to the shared Downloads folder: say so before saving.
@@ -111,19 +107,7 @@ object Downloads {
         MainActivity.current?.requestAndroidPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS)) { }
     }
 
-    private fun fileName(r: WebResponse): String {
-        val cd = r.headers["Content-Disposition"] ?: r.headers["content-disposition"]
-        val ct = r.headers["Content-Type"] ?: r.headers["content-type"]
-        var n = URLUtil.guessFileName(r.uri, cd, ct?.substringBefore(';'))
-        n = n.replace(Regex("[\\\\/:*?\"<>|\\u0000-\\u001f]"), "_").take(120)
-        return n.ifBlank { "download" }
-    }
-
-    private fun mime(r: WebResponse, name: String): String {
-        val ct = (r.headers["Content-Type"] ?: r.headers["content-type"])?.substringBefore(';')?.trim()
-        if (!ct.isNullOrBlank() && ct != "application/octet-stream") return ct
-        return MimeTypeMap.getSingleton().getMimeTypeFromExtension(name.substringAfterLast('.', "").lowercase()) ?: "application/octet-stream"
-    }
+    private fun named(r: WebResponse) = FileName.of(r.uri, header(r, "Content-Disposition"), header(r, "Content-Type"), 120)
 
     private fun save(url: String, name: String, mime: String, size: Long, body: InputStream?, private: Boolean, encoding: String? = null) {
         val app = TorusApp.instance
