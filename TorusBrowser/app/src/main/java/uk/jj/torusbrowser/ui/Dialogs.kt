@@ -86,7 +86,7 @@ import uk.jj.torusbrowser.ui.theme.Violet
 @Composable
 fun Dialogs(activity: MainActivity) {
     if (UiState.crashNote) { CrashNoteDialog(activity); return }
-    if (UiState.locked) return
+    if (UiState.covered) return
     // Only a request from the tab on screen (or from the app itself) is shown; others wait their turn.
     val cur = Tabs.current
     val a = Prompts.queue.firstOrNull { it.tab == null || it.tab === cur } ?: return

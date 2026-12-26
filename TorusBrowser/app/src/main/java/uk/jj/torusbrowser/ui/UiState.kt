@@ -8,6 +8,7 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import uk.jj.torusbrowser.engine.TabKind
+import uk.jj.torusbrowser.engine.Tabs
 
 enum class Screen {
     Browser, Tabs, Settings, SettingsShields, SettingsPrivacy, SettingsSearch, SettingsLook, SettingsSecurity, SettingsSites,
@@ -28,6 +29,14 @@ object UiState {
     var assistantSheet by mutableStateOf(false)
     var tabsKind by mutableStateOf(TabKind.NORMAL)
     var locked by mutableStateOf(false)
+    /** The app was left with private or Tor tabs open and "Lock private tabs" on: ask before any of them is shown. */
+    var privateDue by mutableStateOf(false)
+    /** Locked only because a private or Tor tab was about to be shown, so the normal tabs can still be used. */
+    var lockedPrivate by mutableStateOf(false)
+    /** A private or Tor tab, or the grid of them, is what's on screen. */
+    val privateOnScreen get() = Tabs.current?.isPrivate == true || (screen == Screen.Tabs && tabsKind != TabKind.NORMAL)
+    /** The lock screen covers everything. Worked out as the screen is drawn, so nothing private shows for a moment first. */
+    val covered get() = locked || (privateDue && privateOnScreen)
     var burning by mutableStateOf(false)
     var opening by mutableStateOf(true)
     var siteSettingsHost by mutableStateOf("")
@@ -40,6 +49,9 @@ object UiState {
     var exitArmed = false
     /** Goes up when the app goes to the background, so revealed passwords are hidden again. */
     var hideSecrets by mutableStateOf(0)
+
+    /** The person has been confirmed (or everything was wiped): nothing is locked until the app is left again. */
+    fun opened() { locked = false; lockedPrivate = false; privateDue = false }
 
     /** Burn, after a confirmation unless the user chose instant Burn. */
     fun askBurn() {

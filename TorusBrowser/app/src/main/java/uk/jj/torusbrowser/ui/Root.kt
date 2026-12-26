@@ -43,7 +43,7 @@ fun Root(activity: MainActivity) {
         Dialogs(activity)
         ToastHost()
         if (UiState.burning) BurnOverlay()
-        if (UiState.locked) LockScreen(activity)
+        if (UiState.covered) LockScreen(activity)
         AnimatedVisibility(visible = UiState.opening, enter = androidx.compose.animation.EnterTransition.None, exit = fadeOut()) {
             OpeningScreen { UiState.opening = false }
         }

@@ -184,9 +184,14 @@ fun LockScreen(activity: MainActivity) {
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
             TorusMark(110.dp)
             Spacer(Modifier.height(18.dp))
-            Text("Torus Browser is locked", color = Color.White, style = MaterialTheme.typography.titleLarge)
+            val onlyPrivate = UiState.lockedPrivate || !UiState.locked
+            Text(if (onlyPrivate) "Private tabs are locked" else "Torus Browser is locked", color = Color.White, style = MaterialTheme.typography.titleLarge)
             Spacer(Modifier.height(24.dp))
             GradientButton("Unlock", icon = Icons.Rounded.Lock) { activity.unlock() }
+            if (onlyPrivate) {
+                Spacer(Modifier.height(10.dp))
+                androidx.compose.material3.TextButton({ activity.toNormalTabs() }) { Text("Back to normal tabs", color = Color(0xFFC4B5FD)) }
+            }
             // If the phone can't confirm it's you (no screen lock any more), the lock never just opens.
             // You can set a screen lock, or wipe everything first and carry on without the lock.
             val problem = activity.lockProblem()
@@ -205,7 +210,7 @@ fun LockScreen(activity: MainActivity) {
                         Tabs.create(TabKind.NORMAL)
                         UiState.home()
                         sc.lockApp = false; sc.lockPrivate = false
-                        UiState.locked = false
+                        UiState.opened()
                         Prompts.toast("Everything was wiped and the app lock is off", long = true)
                     }
                 }) { Text("Burn everything and turn the lock off", color = Color(0xFFFDA29B)) }

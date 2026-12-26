@@ -28,7 +28,9 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.fragment.app.FragmentActivity
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.launch
 import org.mozilla.geckoview.GeckoResult
 import org.mozilla.geckoview.GeckoSession
@@ -81,6 +83,7 @@ class MainActivity : FragmentActivity(), Tabs.Ui {
         Tabs.ui = this
         if (savedInstanceState != null) UiState.opening = false
         UiState.locked = settings.lockApp || UiState.locked
+        if (settings.lockApp) UiState.lockedPrivate = false
         // Opened from recent apps, or put back after Android closed the app: the old request comes again.
         intentDone = savedInstanceState?.getBoolean(INTENT_DONE) == true || intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
@@ -97,7 +100,7 @@ class MainActivity : FragmentActivity(), Tabs.Ui {
             }
             TorusTheme(settings.theme, tone) { Root(this) }
             val sysDark = androidx.compose.foundation.isSystemInDarkTheme()
-            val darkBars = UiState.opening || !settings.onboarded || UiState.locked || (tone?.dark ?: when (settings.theme) { "dark" -> true; "light" -> false; else -> sysDark })
+            val darkBars = UiState.opening || !settings.onboarded || UiState.covered || (tone?.dark ?: when (settings.theme) { "dark" -> true; "light" -> false; else -> sysDark })
             LaunchedEffect(darkBars) {
                 val nav = if (darkBars) androidx.activity.SystemBarStyle.dark(0xFF090B17.toInt()) else androidx.activity.SystemBarStyle.light(0xFFFFFFFF.toInt(), 0x33000000)
                 val status = if (darkBars) androidx.activity.SystemBarStyle.dark(android.graphics.Color.TRANSPARENT) else androidx.activity.SystemBarStyle.light(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT)
@@ -131,6 +134,16 @@ class MainActivity : FragmentActivity(), Tabs.Ui {
             Prompts.toast("Torus Browser closed unexpectedly last time", "Details", long = true) { UiState.crashNote = true }
         }
         if (UiState.locked) { wentBackground = false; unlock() }
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                // Switching to a private or Tor tab from a normal one asks too, not only coming back to one.
+                snapshotFlow { UiState.privateDue && UiState.privateOnScreen }.collect { if (it) lockPrivate() }
+            }
+        }
+        lifecycleScope.launch {
+            // Once those tabs are gone (closed or burned) there is nothing left to ask about.
+            snapshotFlow { UiState.privateDue && Tabs.tabs.none { it.isPrivate } }.collect { if (it && !UiState.locked) UiState.privateDue = false }
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -179,6 +192,7 @@ class MainActivity : FragmentActivity(), Tabs.Ui {
      */
     private var lastExitTap = 0L
     fun goBack() {
+        if (UiState.locked && UiState.lockedPrivate) { toNormalTabs(); return }
         if (UiState.screen == Screen.Tabs && UiState.exitArmed) { UiState.exitArmed = false; UiState.home(); finishSoft(); return }
         UiState.exitArmed = false
         if (UiState.back()) return
@@ -205,7 +219,7 @@ class MainActivity : FragmentActivity(), Tabs.Ui {
 
     /** True when what's on screen must not be captured or shown in Recents. */
     private fun secureScreen(): Boolean {
-        if (UiState.locked) return true
+        if (UiState.covered) return true
         if (UiState.screen == Screen.Passwords) return true
         if (settings.screenshotsInPrivate) return false
         if (UiState.screen == Screen.Tabs && UiState.tabsKind != TabKind.NORMAL) return true
@@ -216,9 +230,8 @@ class MainActivity : FragmentActivity(), Tabs.Ui {
     override fun onStart() {
         super.onStart()
         Tabs.current?.session?.setActive(true)
-        val privateOnScreen = Tabs.current?.isPrivate == true || (UiState.screen == Screen.Tabs && UiState.tabsKind != TabKind.NORMAL)
-        if (wentBackground && settings.lockApp) { UiState.locked = true; unlock() }
-        else if (wentBackground && settings.lockPrivate && privateOnScreen) { UiState.locked = true; unlock() }
+        if (wentBackground && settings.lockApp) { UiState.locked = true; UiState.lockedPrivate = false; unlock() }
+        else if (wentBackground && UiState.privateDue && UiState.privateOnScreen) { UiState.locked = true; UiState.lockedPrivate = true; unlock() }
         wentBackground = false
         maybeCheckUpdate()
     }
@@ -227,6 +240,7 @@ class MainActivity : FragmentActivity(), Tabs.Ui {
         super.onStop()
         if (isChangingConfigurations) return
         wentBackground = true
+        if (settings.lockPrivate && !settings.lockApp && Tabs.tabs.any { it.isPrivate }) UiState.privateDue = true
         Tabs.save()
         for (t in Tabs.tabs) if (!t.mediaPlaying) t.session.setActive(false)
         // Private previews and revealed passwords don't survive the app leaving the screen.
@@ -272,15 +286,35 @@ class MainActivity : FragmentActivity(), Tabs.Ui {
         }
     }
 
+    private fun lockPrivate() {
+        if (UiState.locked) return
+        UiState.lockedPrivate = true
+        UiState.locked = true
+        unlock()
+    }
+
+    /** Leaves the private tabs locked and goes to the normal tab used last. */
+    fun toNormalTabs() {
+        if (UiState.locked && !UiState.lockedPrivate) return
+        UiState.command = false; UiState.commandText = ""; UiState.menu = false; UiState.shield = false; UiState.find = false
+        UiState.assistantSheet = false; UiState.popups = false
+        UiState.tabsKind = TabKind.NORMAL
+        UiState.home()
+        val last = Tabs.tabs.filter { it.kind == TabKind.NORMAL && !it.provisional }.maxByOrNull { it.lastUsed }
+        if (last != null) Tabs.select(last) else Tabs.create(TabKind.NORMAL)
+        UiState.lockedPrivate = false
+        UiState.locked = false
+    }
+
     /** Stays locked until Android confirms it's you; it never opens because the check couldn't run. */
     fun unlock() {
         val auth = BiometricManager.Authenticators.BIOMETRIC_WEAK or BiometricManager.Authenticators.DEVICE_CREDENTIAL
         lockProblem()?.let { Prompts.toast(it, long = true); return }
         val prompt = BiometricPrompt(this, ContextCompat.getMainExecutor(this), object : BiometricPrompt.AuthenticationCallback() {
-            override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) { UiState.locked = false }
+            override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) { UiState.opened() }
         })
         prompt.authenticate(
-            BiometricPrompt.PromptInfo.Builder().setTitle("Unlock Torus Browser").setAllowedAuthenticators(auth).build(),
+            BiometricPrompt.PromptInfo.Builder().setTitle(if (UiState.lockedPrivate) "Unlock private tabs" else "Unlock Torus Browser").setAllowedAuthenticators(auth).build(),
         )
     }
 
